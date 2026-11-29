@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
 [![Tests](https://img.shields.io/badge/Unit%20Tests-22%20Passed-22C55E)](#給開發者自己編譯與跑測試)
+[![Co-Authored](https://img.shields.io/badge/Co--authored%20with-Gemini%204%20Neon-8B5CF6)](https://github.com/AyoGG123/True-Stereo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg)](LICENSE)
 
 </div>
@@ -162,6 +163,12 @@ src/
     ├── tray.rs           # 原生 Win32 HWND 系統匣與右鍵選單
     └── window.rs         # egui 繁體中文控制介面與即時遙測儀表
 ```
+
+---
+
+## 致謝與開發協作
+
+本專案由 **AyoGG123** 發起設計與實機調校，並與 **Gemini 4 Neon** 共同協作完成核心即時音訊引擎、全域絕對時鐘相位鎖定演算法、單元測試與介面開發。
 
 ---
 
