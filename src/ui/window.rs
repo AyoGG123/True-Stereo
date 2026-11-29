@@ -35,6 +35,7 @@ pub struct TrueStereoApp {
     last_vol_poll: Instant,
     left_hw_vol: Option<(f32, bool)>,
     right_hw_vol: Option<(f32, bool)>,
+    link_hw_volume: bool,
 
     status_toast: Option<(String, Instant)>,
     allow_quit: Arc<AtomicBool>,
@@ -97,6 +98,7 @@ impl TrueStereoApp {
             last_vol_poll: Instant::now(),
             left_hw_vol,
             right_hw_vol,
+            link_hw_volume: true,
             status_toast: None,
             allow_quit,
             hwnd_raw,
@@ -387,9 +389,12 @@ impl eframe::App for TrueStereoApp {
                     ui.add_space(10.0);
 
                     // ===== 2. Dual Independent L / R Speaker Cards =====
+                    let mut left_vol_req: Option<(f32, bool)> = None;
+                    let mut right_vol_req: Option<(f32, bool)> = None;
+
                     ui.columns(2, |cols| {
                         // Left Channel Card
-                        let changed_l = render_channel_card(
+                        let act_l = render_channel_card(
                             &mut cols[0],
                             "LEFT 左聲道設備",
                             COLOR_LEFT,
@@ -399,12 +404,15 @@ impl eframe::App for TrueStereoApp {
                             &snap.left,
                             self.left_hw_vol,
                         );
-                        if changed_l {
+                        if act_l.binding_changed {
                             config_changed = true;
+                        }
+                        if act_l.new_hw_vol.is_some() {
+                            left_vol_req = act_l.new_hw_vol;
                         }
 
                         // Right Channel Card
-                        let changed_r = render_channel_card(
+                        let act_r = render_channel_card(
                             &mut cols[1],
                             "RIGHT 右聲道設備",
                             COLOR_RIGHT,
@@ -414,10 +422,48 @@ impl eframe::App for TrueStereoApp {
                             &snap.right,
                             self.right_hw_vol,
                         );
-                        if changed_r {
+                        if act_r.binding_changed {
                             config_changed = true;
                         }
+                        if act_r.new_hw_vol.is_some() {
+                            right_vol_req = act_r.new_hw_vol;
+                        }
                     });
+
+                    // Apply live hardware endpoint volume changes (with optional L/R link!)
+                    if let Some((scalar, muted)) = left_vol_req {
+                        let _ = set_endpoint_volume(
+                            &self.config.left_device.endpoint_id,
+                            scalar,
+                            muted,
+                        );
+                        self.left_hw_vol = Some((scalar, muted));
+                        if self.link_hw_volume {
+                            let _ = set_endpoint_volume(
+                                &self.config.right_device.endpoint_id,
+                                scalar,
+                                muted,
+                            );
+                            self.right_hw_vol = Some((scalar, muted));
+                        }
+                        self.last_vol_poll = Instant::now();
+                    } else if let Some((scalar, muted)) = right_vol_req {
+                        let _ = set_endpoint_volume(
+                            &self.config.right_device.endpoint_id,
+                            scalar,
+                            muted,
+                        );
+                        self.right_hw_vol = Some((scalar, muted));
+                        if self.link_hw_volume {
+                            let _ = set_endpoint_volume(
+                                &self.config.left_device.endpoint_id,
+                                scalar,
+                                muted,
+                            );
+                            self.left_hw_vol = Some((scalar, muted));
+                        }
+                        self.last_vol_poll = Instant::now();
+                    }
 
                     ui.add_space(10.0);
 
@@ -432,32 +478,44 @@ impl eframe::App for TrueStereoApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .button("對齊左右硬體音量至 100%")
+                                    .button("對齊左右硬體音量")
                                     .on_hover_text(
-                                        "將左右實體設備的 Windows 硬體音量統一設為 100% 並取消靜音，確保左右出力一致，平時直接用系統總音量控制。",
+                                        "將右聲道硬體音量立即對齊至與左聲道相同的百分比並取消靜音（也可以直接在上方卡片拉動滑桿）。",
                                     )
                                     .clicked()
                                 {
+                                    let target = self
+                                        .left_hw_vol
+                                        .or(self.right_hw_vol)
+                                        .map(|(v, _)| v)
+                                        .unwrap_or(0.6);
                                     let r1 = set_endpoint_volume(
                                         &self.config.left_device.endpoint_id,
-                                        1.0,
+                                        target,
                                         false,
                                     );
                                     let r2 = set_endpoint_volume(
                                         &self.config.right_device.endpoint_id,
-                                        1.0,
+                                        target,
                                         false,
                                     );
-                                    self.left_hw_vol =
-                                        get_endpoint_volume(&self.config.left_device.endpoint_id);
-                                    self.right_hw_vol =
-                                        get_endpoint_volume(&self.config.right_device.endpoint_id);
+                                    self.left_hw_vol = Some((target, false));
+                                    self.right_hw_vol = Some((target, false));
+                                    self.last_vol_poll = Instant::now();
                                     if r1.is_ok() && r2.is_ok() {
-                                        self.set_toast("已將左右實體喇叭硬體音量對齊至 100%");
+                                        self.set_toast(format!(
+                                            "已將左右實體喇叭硬體音量對齊至 {:.0}%",
+                                            target * 100.0
+                                        ));
                                     } else {
                                         self.set_toast("部分設備尚未綁定或無法設定硬體音量");
                                     }
                                 }
+
+                                ui.checkbox(&mut self.link_hw_volume, "連動左右硬體音量")
+                                    .on_hover_text(
+                                        "勾選時，拖曳任一邊的硬體音量滑桿會同步調整左右兩顆喇叭；取消勾選即可各自獨立微調。",
+                                    );
                             });
                         });
 
@@ -754,6 +812,11 @@ impl eframe::App for TrueStereoApp {
     }
 }
 
+struct ChannelCardAction {
+    binding_changed: bool,
+    new_hw_vol: Option<(f32, bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_channel_card(
     ui: &mut egui::Ui,
@@ -764,8 +827,9 @@ fn render_channel_card(
     devices: &[AudioDeviceInfo],
     snap: &ChannelSnapshot,
     hw_vol: Option<(f32, bool)>,
-) -> bool {
-    let mut changed = false;
+) -> ChannelCardAction {
+    let mut binding_changed = false;
+    let mut new_hw_vol: Option<(f32, bool)> = None;
 
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -791,7 +855,7 @@ fn render_channel_card(
                     let is_sel = binding.endpoint_id == dev.endpoint_id;
                     if ui.selectable_label(is_sel, dev.display_label()).clicked() {
                         *binding = dev.to_binding();
-                        changed = true;
+                        binding_changed = true;
                     }
                 }
             });
@@ -852,16 +916,11 @@ fn render_channel_card(
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("硬體音量 / 穩定度:").size(11.5).color(COLOR_MUTED));
-                let vol_txt = match hw_vol {
-                    Some((v, true)) => format!("靜音 ({:.0}%)", v * 100.0),
-                    Some((v, false)) => format!("{:.0}%", v * 100.0),
-                    None => "—".into(),
-                };
+                ui.label(RichText::new("穩定度:").size(11.5).color(COLOR_MUTED));
                 ui.label(
                     RichText::new(format!(
-                        "{} • 欠載 {} • 自癒 {}",
-                        vol_txt, snap.underruns, snap.recoveries
+                        "欠載 {} • 自癒 {}",
+                        snap.underruns, snap.recoveries
                     ))
                     .size(11.5)
                     .color(if snap.underruns == 0 {
@@ -873,6 +932,36 @@ fn render_channel_card(
                 ui.end_row();
             });
 
+        // Direct Hardware Endpoint Volume Slider & Mute Control
+        if let Some((scalar, muted)) = hw_vol {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let mut pct = (scalar * 100.0).round().clamp(0.0, 100.0) as i32;
+                let mute_label = if muted { "已靜音" } else { "硬體音量" };
+                let mute_btn = egui::Button::new(
+                    RichText::new(mute_label)
+                        .size(11.5)
+                        .color(if muted { COLOR_ERR } else { COLOR_MUTED }),
+                )
+                .min_size(Vec2::new(56.0, 20.0));
+                if ui
+                    .add(mute_btn)
+                    .on_hover_text("點擊切換此設備靜音 / 取消靜音")
+                    .clicked()
+                {
+                    new_hw_vol = Some((scalar, !muted));
+                }
+
+                ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(90.0);
+                if ui
+                    .add(egui::Slider::new(&mut pct, 0..=100).suffix("%"))
+                    .changed()
+                {
+                    new_hw_vol = Some(((pct as f32) / 100.0, false));
+                }
+            });
+        }
+
         if !snap.last_error.is_empty() && snap.state != WorkerState::Streaming {
             ui.add_space(4.0);
             ui.label(
@@ -883,7 +972,10 @@ fn render_channel_card(
         }
     });
 
-    changed
+    ChannelCardAction {
+        binding_changed,
+        new_hw_vol,
+    }
 }
 
 fn card_frame() -> egui::Frame {
