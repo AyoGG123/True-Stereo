@@ -53,9 +53,9 @@
 **True Stereo 的解法：全域絕對時鐘端到端相位鎖定 (Wall-Clock End-to-End Acoustic Phase Lock)**
 - 引擎為每一顆音訊樣本建立統一的高精度絕對時間基準（Windows QPC），直接計算每個聲道從「進入系統」到「離開 WASAPI 緩衝進入喇叭單體」的**真實端到端發聲時刻**：
 
-$$
-\text{ExactLatency} = \left(t_{\text{now}} + \frac{\text{padding}}{F_{\text{out}}}\right) - \left(t_{\text{origin}} + \frac{\text{sample\_pos}}{F_{\text{in}}}\right)
-$$
+```math
+\text{ExactLatency} = \left(t_{\text{now}} + \frac{\text{padding}}{F_{\text{out}}}\right) - \left(t_{\text{origin}} + \frac{N_{\text{read}}}{F_{\text{in}}}\right)
+```
 
 - Capture 鋸齒波、Render 喚醒相位差、兩顆 USB 晶振漂移與 WASAPI 緩衝差異在這個公式裡會**從數學上完全抵銷**。
 - 不管聽 1 小時還是 10 小時、就算單邊拔插重連，左右喇叭都會永遠鎖死在同一微秒時間軸上，**三頻從頭到尾都像天生一體的雙聲道喇叭一樣結實立體！**
