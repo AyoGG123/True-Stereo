@@ -1,0 +1,968 @@
+use crate::config::{CaptureMode, DeviceBinding};
+use std::fmt;
+use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_EnumeratorName, DEVPKEY_Device_InstanceId,
+};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+};
+use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+
+const WAVE_FORMAT_IEEE_FLOAT: u32 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const AUDCLNT_E_DEVICE_IN_USE_HR: i32 = 0x8889000A_u32 as i32;
+
+fn format_wasapi_err(ctx: &str, err: windows::core::Error) -> String {
+    if err.code().0 == AUDCLNT_E_DEVICE_IN_USE_HR {
+        "設備正被其他程式獨佔使用（例如 Voicemeeter WDM 獨佔模式），關閉後將自動無縫接管".to_string()
+    } else {
+        format!("{ctx}: {err}")
+    }
+}
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+
+/// RAII wrapper for COM initialization on worker threads.
+pub struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    pub fn init_mta() -> Self {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFlow {
+    Render,
+    Capture,
+}
+
+/// Auto-detected hardware transport type for adaptive buffer/PLL tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Usb,
+    Wired,
+    Bluetooth,
+    Virtual,
+    Unknown,
+}
+
+impl TransportKind {
+    pub fn is_wireless(self) -> bool {
+        matches!(self, Self::Bluetooth)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Wired => "有線",
+            Self::Bluetooth => "藍牙",
+            Self::Virtual => "虛擬裝置",
+            Self::Unknown => "音訊裝置",
+        }
+    }
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioDeviceInfo {
+    pub endpoint_id: String,
+    pub friendly_name: String,
+    pub flow: DeviceFlow,
+    pub transport: TransportKind,
+    pub is_bluetooth_hfp: bool,
+    pub is_default: bool,
+}
+
+impl AudioDeviceInfo {
+    pub fn to_binding(&self) -> DeviceBinding {
+        DeviceBinding {
+            endpoint_id: self.endpoint_id.clone(),
+            friendly_name: self.friendly_name.clone(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut label = format!("[{}] {}", self.transport.label(), self.friendly_name);
+        if self.is_default {
+            label.push_str(" ★預設");
+        }
+        label
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFormat {
+    F32,
+    I16,
+    I32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StreamFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub block_align: u16,
+    pub sample_format: SampleFormat,
+}
+
+pub fn create_device_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    unsafe {
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))
+    }
+}
+
+unsafe fn pwstr_to_string(pwstr: PWSTR) -> String {
+    if pwstr.is_null() {
+        return String::new();
+    }
+    let s = pwstr.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    s
+}
+
+unsafe fn read_prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> String {
+    match store.GetValue(key) {
+        Ok(pv) => pv.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn devpkey_to_propertykey(fmtid: windows::core::GUID, pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY { fmtid, pid }
+}
+
+fn classify_transport(friendly_name: &str, enumerator: &str, instance_id: &str) -> (TransportKind, bool) {
+    let name_up = friendly_name.to_uppercase();
+    let enum_up = enumerator.to_uppercase();
+    let inst_up = instance_id.to_uppercase();
+
+    let is_hfp = enum_up.contains("BTHHFENUM")
+        || inst_up.contains("BTHHFENUM")
+        || name_up.contains("HANDS-FREE")
+        || name_up.contains("AG AUDIO")
+        || name_up.contains("免持");
+
+    if is_hfp
+        || enum_up.contains("BTHENUM")
+        || inst_up.contains("BTHENUM")
+        || enum_up.starts_with("BTH")
+    {
+        return (TransportKind::Bluetooth, is_hfp);
+    }
+
+    if name_up.contains("VB-AUDIO")
+        || name_up.contains("CABLE ")
+        || name_up.contains("CABLE INPUT")
+        || name_up.contains("CABLE OUTPUT")
+        || name_up.contains("VIRTUAL")
+        || name_up.contains("VOICEMEETER")
+        || name_up.contains("TRUE STEREO")
+        || enum_up.contains("ROOT")
+    {
+        return (TransportKind::Virtual, false);
+    }
+
+    if enum_up.contains("USB") || inst_up.contains("USB\\") || name_up.contains("USB") {
+        return (TransportKind::Usb, false);
+    }
+
+    if enum_up.contains("HDAUDIO")
+        || enum_up.contains("INTELAUDIO")
+        || enum_up.contains("PCI")
+        || enum_up.contains("DISPLAY")
+    {
+        return (TransportKind::Wired, false);
+    }
+
+    (TransportKind::Unknown, false)
+}
+
+pub fn inspect_device(device: &IMMDevice, flow: DeviceFlow, default_id: &str) -> Result<AudioDeviceInfo, String> {
+    unsafe {
+        let id_pwstr = device
+            .GetId()
+            .map_err(|e| format!("IMMDevice::GetId failed: {e}"))?;
+        let endpoint_id = pwstr_to_string(id_pwstr);
+
+        let store = device
+            .OpenPropertyStore(STGM_READ)
+            .map_err(|e| format!("OpenPropertyStore failed: {e}"))?;
+
+        let friendly_name = read_prop_string(&store, &PKEY_Device_FriendlyName);
+        let enum_key = devpkey_to_propertykey(
+            DEVPKEY_Device_EnumeratorName.fmtid,
+            DEVPKEY_Device_EnumeratorName.pid,
+        );
+        let inst_key = devpkey_to_propertykey(
+            DEVPKEY_Device_InstanceId.fmtid,
+            DEVPKEY_Device_InstanceId.pid,
+        );
+        let enumerator = read_prop_string(&store, &enum_key);
+        let instance_id = read_prop_string(&store, &inst_key);
+
+        let (transport, is_bluetooth_hfp) =
+            classify_transport(&friendly_name, &enumerator, &instance_id);
+
+        Ok(AudioDeviceInfo {
+            is_default: !default_id.is_empty() && endpoint_id == default_id,
+            endpoint_id,
+            friendly_name,
+            flow,
+            transport,
+            is_bluetooth_hfp,
+        })
+    }
+}
+
+/// Enumerate active Windows audio endpoints for the specified flow.
+pub fn list_active_devices(flow: DeviceFlow, hide_hfp: bool) -> Result<Vec<AudioDeviceInfo>, String> {
+    let _com = ComGuard::init_mta();
+    let enumerator = create_device_enumerator()?;
+    let data_flow = match flow {
+        DeviceFlow::Render => eRender,
+        DeviceFlow::Capture => eCapture,
+    };
+
+    unsafe {
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(data_flow, eConsole)
+            .ok()
+            .and_then(|d| d.GetId().ok())
+            .map(|p| pwstr_to_string(p))
+            .unwrap_or_default();
+
+        let collection = enumerator
+            .EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE)
+            .map_err(|e| format!("EnumAudioEndpoints failed: {e}"))?;
+
+        let count = collection
+            .GetCount()
+            .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
+
+        let mut list = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(dev) = collection.Item(i) {
+                if let Ok(info) = inspect_device(&dev, flow, &default_id) {
+                    if hide_hfp && info.is_bluetooth_hfp {
+                        continue;
+                    }
+                    list.push(info);
+                }
+            }
+        }
+        list.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
+        Ok(list)
+    }
+}
+
+/// Resolve a `DeviceBinding` to an active `IMMDevice` (tries exact Endpoint ID first,
+/// then falls back to Friendly Name match so USB re-enumeration never requires manual refresh!).
+pub fn resolve_bound_device(
+    enumerator: &IMMDeviceEnumerator,
+    binding: &DeviceBinding,
+    flow: DeviceFlow,
+) -> Result<(IMMDevice, AudioDeviceInfo), String> {
+    if binding.is_empty() {
+        return Err("尚未綁定音訊設備".to_string());
+    }
+
+    let data_flow = match flow {
+        DeviceFlow::Render => eRender,
+        DeviceFlow::Capture => eCapture,
+    };
+
+    unsafe {
+        // 1. Primary fast path: exact Endpoint ID lookup (must be ACTIVE)
+        if !binding.endpoint_id.is_empty() {
+            let wide: Vec<u16> = binding
+                .endpoint_id
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            if let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr())) {
+                if let Ok(state) = dev.GetState() {
+                    if state == DEVICE_STATE_ACTIVE {
+                        if let Ok(info) = inspect_device(&dev, flow, "") {
+                            return Ok((dev, info));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: match active endpoint by Friendly Name (handles USB port moves / driver updates)
+        if !binding.friendly_name.is_empty() {
+            let collection = enumerator
+                .EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE)
+                .map_err(|e| format!("EnumAudioEndpoints failed: {e}"))?;
+            let count = collection.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = collection.Item(i) {
+                    if let Ok(info) = inspect_device(&dev, flow, "") {
+                        if !info.is_bluetooth_hfp
+                            && info
+                                .friendly_name
+                                .eq_ignore_ascii_case(&binding.friendly_name)
+                        {
+                            return Ok((dev, info));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!("找不到上線中的設備: {}", binding.friendly_name))
+}
+
+unsafe fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<StreamFormat, String> {
+    let base = *wf;
+    let format_tag = base.wFormatTag as u32;
+    let sample_format = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
+        SampleFormat::F32
+    } else if format_tag == WAVE_FORMAT_PCM {
+        match base.wBitsPerSample {
+            16 => SampleFormat::I16,
+            32 => SampleFormat::I32,
+            other => return Err(format!("不支援的 PCM 位元深度: {other}")),
+        }
+    } else if format_tag == WAVE_FORMAT_EXTENSIBLE {
+        let ext = *(wf as *const WAVEFORMATEXTENSIBLE);
+        let sub = ext.SubFormat;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            SampleFormat::F32
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            match base.wBitsPerSample {
+                16 => SampleFormat::I16,
+                32 => SampleFormat::I32,
+                other => return Err(format!("不支援的 Extensible PCM 位元深度: {other}")),
+            }
+        } else {
+            return Err(format!("不支援的 WAVEFORMATEXTENSIBLE SubFormat: {:?}", sub));
+        }
+    } else {
+        return Err(format!("不支援的音訊格式 wFormatTag: {format_tag}"));
+    };
+
+    Ok(StreamFormat {
+        sample_rate: base.nSamplesPerSec,
+        channels: base.nChannels,
+        bits_per_sample: base.wBitsPerSample,
+        block_align: base.nBlockAlign,
+        sample_format,
+    })
+}
+
+/// Read an interleaved raw WASAPI sample at `(frame_idx, ch_idx)` as normalized `f32` (`-1.0..1.0`).
+#[inline]
+pub unsafe fn read_raw_sample(
+    data: *const u8,
+    fmt: &StreamFormat,
+    frame_idx: usize,
+    ch_idx: usize,
+) -> f32 {
+    let ch = ch_idx.min((fmt.channels as usize).saturating_sub(1));
+    let frame_ptr = data.add(frame_idx * fmt.block_align as usize);
+    match fmt.sample_format {
+        SampleFormat::F32 => *(frame_ptr as *const f32).add(ch),
+        SampleFormat::I16 => (*(frame_ptr as *const i16).add(ch)) as f32 / 32768.0,
+        SampleFormat::I32 => (*(frame_ptr as *const i32).add(ch)) as f32 / 2_147_483_648.0,
+    }
+}
+
+/// Write a normalized `f32` slice (one frame of `fmt.channels` channels) into raw WASAPI buffer.
+#[inline]
+pub unsafe fn write_raw_frame(
+    data: *mut u8,
+    fmt: &StreamFormat,
+    frame_idx: usize,
+    samples: &[f32],
+) {
+    let frame_ptr = data.add(frame_idx * fmt.block_align as usize);
+    let ch_count = fmt.channels as usize;
+    match fmt.sample_format {
+        SampleFormat::F32 => {
+            let dst = frame_ptr as *mut f32;
+            for c in 0..ch_count {
+                *dst.add(c) = *samples.get(c).unwrap_or(&0.0);
+            }
+        }
+        SampleFormat::I16 => {
+            let dst = frame_ptr as *mut i16;
+            for c in 0..ch_count {
+                let s = samples.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                *dst.add(c) = (s * 32767.0) as i16;
+            }
+        }
+        SampleFormat::I32 => {
+            let dst = frame_ptr as *mut i32;
+            for c in 0..ch_count {
+                let s = samples.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                *dst.add(c) = (s * 2_147_483_647.0) as i32;
+            }
+        }
+    }
+}
+
+pub struct WasapiRenderStream {
+    pub client: IAudioClient,
+    pub render_client: IAudioRenderClient,
+    pub clock: Option<IAudioClock>,
+    pub event_handle: HANDLE,
+    pub format: StreamFormat,
+    pub buffer_frames: u32,
+    pub period_frames: u32,
+    pub low_latency_active: bool,
+}
+
+impl Drop for WasapiRenderStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            if !self.event_handle.is_invalid() {
+                let _ = CloseHandle(self.event_handle);
+            }
+        }
+    }
+}
+
+/// Open an event-driven WASAPI Render stream, preferring `IAudioClient3` minimal shared period
+/// on USB/wired devices for native-like ultra-low latency.
+pub fn open_render_stream(
+    device: &IMMDevice,
+    transport: TransportKind,
+) -> Result<WasapiRenderStream, String> {
+    unsafe {
+        let client3: Result<IAudioClient3, _> = device.Activate(CLSCTX_ALL, None);
+        let client: IAudioClient = match &client3 {
+            Ok(c3) => c3.cast().map_err(|e| format!("Cast IAudioClient3->IAudioClient failed: {e}"))?,
+            Err(_) => device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Activate IAudioClient failed: {e}"))?,
+        };
+
+        let mix_ptr = client
+            .GetMixFormat()
+            .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+        let format = parse_waveformat(mix_ptr);
+
+        let mut low_latency_active = false;
+        let mut period_frames = (format.as_ref().map(|f| f.sample_rate).unwrap_or(48_000) / 100).max(128);
+        let mut active_client = client;
+
+        let init_res = if let (Ok(c3), Ok(_fmt)) = (&client3, &format) {
+            if !transport.is_wireless() {
+                let mut default_p = 0u32;
+                let mut fund_p = 0u32;
+                let mut min_p = 0u32;
+                let mut max_p = 0u32;
+                if c3
+                    .GetSharedModeEnginePeriod(
+                        mix_ptr,
+                        &mut default_p,
+                        &mut fund_p,
+                        &mut min_p,
+                        &mut max_p,
+                    )
+                    .is_ok()
+                    && min_p > 0
+                {
+                    match c3.InitializeSharedAudioStream(
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        min_p,
+                        mix_ptr,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            low_latency_active = true;
+                            period_frames = min_p;
+                            Ok(())
+                        }
+                        Err(e) if e.code().0 == AUDCLNT_E_DEVICE_IN_USE_HR => Err(e),
+                        Err(e) => {
+                            log::info!(
+                                "IAudioClient3 min period ({min_p}) unavailable ({e}); falling back to standard shared event mode"
+                            );
+                            // Re-activate a fresh IAudioClient before fallback Initialize
+                            if let Ok(fresh) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                                active_client = fresh;
+                            }
+                            active_client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                0,
+                                0,
+                                mix_ptr,
+                                None,
+                            )
+                        }
+                    }
+                } else {
+                    active_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        0,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                }
+            } else {
+                active_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    0,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+            }
+        } else {
+            active_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                0,
+                0,
+                mix_ptr,
+                None,
+            )
+        };
+
+        CoTaskMemFree(Some(mix_ptr as *const _));
+
+        let format = format?;
+        init_res.map_err(|e| format_wasapi_err("Render IAudioClient::Initialize 失敗", e))?;
+
+        let event_handle = CreateEventW(None, false, false, None)
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        if let Err(e) = active_client.SetEventHandle(event_handle) {
+            let _ = CloseHandle(event_handle);
+            return Err(format!("SetEventHandle failed: {e}"));
+        }
+
+        let buffer_frames = active_client
+            .GetBufferSize()
+            .map_err(|e| format!("GetBufferSize failed: {e}"))?;
+        let render_client: IAudioRenderClient = active_client
+            .GetService()
+            .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
+        let clock: Option<IAudioClock> = active_client.GetService().ok();
+
+        Ok(WasapiRenderStream {
+            client: active_client,
+            render_client,
+            clock,
+            event_handle,
+            format,
+            buffer_frames,
+            period_frames,
+            low_latency_active,
+        })
+    }
+}
+
+pub struct WasapiCaptureStream {
+    pub client: IAudioClient,
+    pub capture_client: IAudioCaptureClient,
+    pub event_handle: HANDLE,
+    pub format: StreamFormat,
+    /// Optional event-driven silent render client keeping loopback clock ticking continuously.
+    pub loopback_keepalive: Option<(IAudioClient, IAudioRenderClient, u32)>,
+    pub event_driven: bool,
+}
+
+impl WasapiCaptureStream {
+    /// Pump silent frames into the loopback keep-alive render stream so the Windows audio engine
+    /// never pauses loopback callbacks during silence or video pauses.
+    pub fn pump_keepalive_silence(&self) {
+        if let Some((ref ka_client, ref ka_render, ka_buf_frames)) = self.loopback_keepalive {
+            unsafe {
+                if let Ok(padding) = ka_client.GetCurrentPadding() {
+                    let avail = ka_buf_frames.saturating_sub(padding);
+                    if avail > 0 {
+                        if ka_render.GetBuffer(avail).is_ok() {
+                            // AUDCLNT_BUFFERFLAGS_SILENT = 2
+                            let _ = ka_render.ReleaseBuffer(avail, 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WasapiCaptureStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            if let Some((ref ka, _, _)) = self.loopback_keepalive {
+                let _ = ka.Stop();
+            }
+            if !self.event_handle.is_invalid() {
+                let _ = CloseHandle(self.event_handle);
+            }
+        }
+    }
+}
+
+/// Open a WASAPI Capture stream (either direct Recording endpoint or Loopback on Render endpoint).
+pub fn open_capture_stream(
+    device: &IMMDevice,
+    mode: CaptureMode,
+) -> Result<WasapiCaptureStream, String> {
+    unsafe {
+        let client3: Result<IAudioClient3, _> = device.Activate(CLSCTX_ALL, None);
+        let client: IAudioClient = match &client3 {
+            Ok(c3) => c3.cast().map_err(|e| format!("Cast IAudioClient3 failed: {e}"))?,
+            Err(_) => device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Activate Capture IAudioClient failed: {e}"))?,
+        };
+
+        let mix_ptr = client
+            .GetMixFormat()
+            .map_err(|e| format!("Capture GetMixFormat failed: {e}"))?;
+        let format = parse_waveformat(mix_ptr);
+
+        let event_handle = CreateEventW(None, false, false, None)
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+
+        let mut event_driven = false;
+        let mut loopback_keepalive = None;
+
+        let init_res = match mode {
+            CaptureMode::DirectCapture => {
+                let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                let res = if let (Ok(c3), Ok(_)) = (&client3, &format) {
+                    let mut def_p = 0u32;
+                    let mut fund_p = 0u32;
+                    let mut min_p = 0u32;
+                    let mut max_p = 0u32;
+                    if c3
+                        .GetSharedModeEnginePeriod(mix_ptr, &mut def_p, &mut fund_p, &mut min_p, &mut max_p)
+                        .is_ok()
+                        && min_p > 0
+                    {
+                        c3.InitializeSharedAudioStream(flags, min_p, mix_ptr, None)
+                            .or_else(|_| {
+                                client.Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    flags,
+                                    0,
+                                    0,
+                                    mix_ptr,
+                                    None,
+                                )
+                            })
+                    } else {
+                        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix_ptr, None)
+                    }
+                } else {
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix_ptr, None)
+                };
+                if res.is_ok() && client.SetEventHandle(event_handle).is_ok() {
+                    event_driven = true;
+                }
+                res
+            }
+            CaptureMode::LoopbackRender => {
+                // Windows WASAPI Loopback streams do not support AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                // reliably across Windows 10/11 builds. Instead, initialize loopback cleanly and
+                // drive event-driven wakeups from an attached silent keep-alive render client!
+                let res = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    400_000, // 40 ms shared capture ring
+                    0,
+                    mix_ptr,
+                    None,
+                );
+
+                if res.is_ok() {
+                    if let Ok(ka_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        let ka_init = if let Ok(ka_c3) = ka_client.cast::<IAudioClient3>() {
+                            let mut def_p = 0u32;
+                            let mut fund_p = 0u32;
+                            let mut min_p = 0u32;
+                            let mut max_p = 0u32;
+                            if ka_c3
+                                .GetSharedModeEnginePeriod(
+                                    mix_ptr,
+                                    &mut def_p,
+                                    &mut fund_p,
+                                    &mut min_p,
+                                    &mut max_p,
+                                )
+                                .is_ok()
+                                && min_p > 0
+                            {
+                                ka_c3
+                                    .InitializeSharedAudioStream(
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        min_p,
+                                        mix_ptr,
+                                        None,
+                                    )
+                                    .or_else(|_| {
+                                        ka_client.Initialize(
+                                            AUDCLNT_SHAREMODE_SHARED,
+                                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                            0,
+                                            0,
+                                            mix_ptr,
+                                            None,
+                                        )
+                                    })
+                            } else {
+                                ka_client.Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    0,
+                                    0,
+                                    mix_ptr,
+                                    None,
+                                )
+                            }
+                        } else {
+                            ka_client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                0,
+                                0,
+                                mix_ptr,
+                                None,
+                            )
+                        };
+
+                        if ka_init.is_ok() && ka_client.SetEventHandle(event_handle).is_ok() {
+                            if let (Ok(ka_render), Ok(ka_frames)) =
+                                (ka_client.GetService::<IAudioRenderClient>(), ka_client.GetBufferSize())
+                            {
+                                if ka_render.GetBuffer(ka_frames).is_ok() {
+                                    let _ = ka_render.ReleaseBuffer(ka_frames, 2);
+                                }
+                                if ka_client.Start().is_ok() {
+                                    event_driven = true;
+                                    loopback_keepalive = Some((ka_client, ka_render, ka_frames));
+                                }
+                            }
+                        }
+                    }
+                }
+                res
+            }
+        };
+
+        CoTaskMemFree(Some(mix_ptr as *const _));
+
+        let format = match format {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = CloseHandle(event_handle);
+                return Err(e);
+            }
+        };
+        if let Err(e) = init_res {
+            let _ = CloseHandle(event_handle);
+            return Err(format!("Capture IAudioClient::Initialize failed: {e}"));
+        }
+
+        let capture_client: IAudioCaptureClient = match client.GetService() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = CloseHandle(event_handle);
+                return Err(format!("GetService(IAudioCaptureClient) failed: {e}"));
+            }
+        };
+
+        Ok(WasapiCaptureStream {
+            client,
+            capture_client,
+            event_handle,
+            format,
+            loopback_keepalive,
+            event_driven,
+        })
+    }
+}
+
+/// Read current Windows hardware endpoint volume (0.0..1.0) and mute state.
+pub fn get_endpoint_volume(endpoint_id: &str) -> Option<(f32, bool)> {
+    if endpoint_id.is_empty() {
+        return None;
+    }
+    let _com = ComGuard::init_mta();
+    let enumerator = create_device_enumerator().ok()?;
+    let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let dev = enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()?;
+        let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let scalar = vol.GetMasterVolumeLevelScalar().ok()?;
+        let muted = vol.GetMute().ok()?.as_bool();
+        Some((scalar, muted))
+    }
+}
+
+/// Set Windows hardware endpoint volume (0.0..1.0) and unmute (useful for aligning L/R USB DACs to 100%).
+pub fn set_endpoint_volume(endpoint_id: &str, scalar: f32, mute: bool) -> Result<(), String> {
+    if endpoint_id.is_empty() {
+        return Err("空設備 ID".to_string());
+    }
+    let _com = ComGuard::init_mta();
+    let enumerator = create_device_enumerator()?;
+    let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let dev = enumerator
+            .GetDevice(PCWSTR(wide.as_ptr()))
+            .map_err(|e| format!("GetDevice failed: {e}"))?;
+        let vol: IAudioEndpointVolume = dev
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate IAudioEndpointVolume failed: {e}"))?;
+        vol.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), std::ptr::null())
+            .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))?;
+        vol.SetMute(mute, std::ptr::null())
+            .map_err(|e| format!("SetMute failed: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_transport_usb_bt_hfp_virtual_and_wired() {
+        assert_eq!(
+            classify_transport(
+                "A1 LEFT (Beosound A1 2nd Gen)",
+                "USB",
+                "USB\\VID_1234&PID_5678\\001"
+            ),
+            (TransportKind::Usb, false)
+        );
+        assert_eq!(
+            classify_transport(
+                "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+                "ROOT",
+                "ROOT\\MEDIA\\0000"
+            ),
+            (TransportKind::Virtual, false)
+        );
+        assert_eq!(
+            classify_transport("CABLE Output (VB-Audio Virtual Cable)", "SWD", ""),
+            (TransportKind::Virtual, false)
+        );
+        assert_eq!(
+            classify_transport(
+                "Beosound A1 2nd Gen Stereo",
+                "BTHENUM",
+                "BTHENUM\\{0000110b}"
+            ),
+            (TransportKind::Bluetooth, false)
+        );
+        assert_eq!(
+            classify_transport(
+                "Beosound A1 Hands-Free AG Audio",
+                "BTHHFENUM",
+                "BTHHFENUM\\BthHFPAudio"
+            ),
+            (TransportKind::Bluetooth, true)
+        );
+        assert_eq!(
+            classify_transport("Realtek High Definition Audio", "HDAUDIO", "HDAUDIO\\FUNC_01"),
+            (TransportKind::Wired, false)
+        );
+    }
+
+    #[test]
+    fn raw_frame_read_write_f32_i16_i32_roundtrip() {
+        // 1. F32 stereo
+        let fmt_f32 = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            block_align: 8,
+            sample_format: SampleFormat::F32,
+        };
+        let mut buf_f32 = [0u8; 16];
+        unsafe {
+            write_raw_frame(buf_f32.as_mut_ptr(), &fmt_f32, 0, &[0.75, -0.25]);
+            write_raw_frame(buf_f32.as_mut_ptr(), &fmt_f32, 1, &[-1.0, 0.5]);
+            assert!((read_raw_sample(buf_f32.as_ptr(), &fmt_f32, 0, 0) - 0.75).abs() < 1e-6);
+            assert!((read_raw_sample(buf_f32.as_ptr(), &fmt_f32, 0, 1) - (-0.25)).abs() < 1e-6);
+            assert!((read_raw_sample(buf_f32.as_ptr(), &fmt_f32, 1, 0) - (-1.0)).abs() < 1e-6);
+            assert!((read_raw_sample(buf_f32.as_ptr(), &fmt_f32, 1, 1) - 0.5).abs() < 1e-6);
+        }
+
+        // 2. I16 stereo (including clamping > 1.0)
+        let fmt_i16 = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            block_align: 4,
+            sample_format: SampleFormat::I16,
+        };
+        let mut buf_i16 = [0u8; 8];
+        unsafe {
+            write_raw_frame(buf_i16.as_mut_ptr(), &fmt_i16, 0, &[0.5, -0.5]);
+            write_raw_frame(buf_i16.as_mut_ptr(), &fmt_i16, 1, &[2.0, -2.0]);
+            assert!((read_raw_sample(buf_i16.as_ptr(), &fmt_i16, 0, 0) - 0.5).abs() < 1e-3);
+            assert!((read_raw_sample(buf_i16.as_ptr(), &fmt_i16, 0, 1) - (-0.5)).abs() < 1e-3);
+            assert!((read_raw_sample(buf_i16.as_ptr(), &fmt_i16, 1, 0) - 1.0).abs() < 1e-3);
+            assert!((read_raw_sample(buf_i16.as_ptr(), &fmt_i16, 1, 1) - (-1.0)).abs() < 1e-3);
+        }
+
+        // 3. I32 stereo
+        let fmt_i32 = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            block_align: 8,
+            sample_format: SampleFormat::I32,
+        };
+        let mut buf_i32 = [0u8; 8];
+        unsafe {
+            write_raw_frame(buf_i32.as_mut_ptr(), &fmt_i32, 0, &[0.25, -0.75]);
+            assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 0) - 0.25).abs() < 1e-6);
+            assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 1) - (-0.75)).abs() < 1e-6);
+        }
+    }
+}

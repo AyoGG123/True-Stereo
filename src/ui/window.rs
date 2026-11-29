@@ -1,0 +1,996 @@
+use crate::audio::engine::{ChannelSnapshot, StereoEngine, TestToneMode, WorkerState};
+use crate::audio::wasapi::{
+    get_endpoint_volume, list_active_devices, set_endpoint_volume, AudioDeviceInfo, DeviceFlow,
+    TransportKind,
+};
+use crate::config::{
+    set_windows_autostart, AppConfig, CaptureMode, ChannelMapMode, DeviceBinding, LatencyProfile,
+};
+use crate::ui::tray::{restore_win32_window, TrayCommand, TrayController};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, RichText, Rounding, Stroke, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+const COLOR_BG_CARD: Color32 = Color32::from_rgb(24, 29, 39);
+const COLOR_BORDER: Color32 = Color32::from_rgb(48, 58, 76);
+const COLOR_LEFT: Color32 = Color32::from_rgb(56, 189, 248);
+const COLOR_RIGHT: Color32 = Color32::from_rgb(52, 211, 153);
+const COLOR_OK: Color32 = Color32::from_rgb(34, 197, 94);
+const COLOR_WARN: Color32 = Color32::from_rgb(245, 158, 11);
+const COLOR_ERR: Color32 = Color32::from_rgb(239, 68, 68);
+const COLOR_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+
+pub struct TrueStereoApp {
+    config: AppConfig,
+    engine: StereoEngine,
+    tray: Option<TrayController>,
+
+    render_devices: Vec<AudioDeviceInfo>,
+    capture_devices: Vec<AudioDeviceInfo>,
+    last_dev_version: u64,
+    last_vol_poll: Instant,
+    left_hw_vol: Option<(f32, bool)>,
+    right_hw_vol: Option<(f32, bool)>,
+
+    status_toast: Option<(String, Instant)>,
+    allow_quit: Arc<AtomicBool>,
+    hwnd_raw: isize,
+    start_hidden_pending: bool,
+}
+
+impl TrueStereoApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized_arg: bool) -> Self {
+        configure_fonts_and_style(&cc.egui_ctx);
+
+        let hwnd_raw = cc
+            .window_handle()
+            .ok()
+            .and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        let mut config = AppConfig::load();
+        let render_devices = list_active_devices(DeviceFlow::Render, config.hide_bluetooth_hfp)
+            .unwrap_or_default();
+        let capture_devices = list_active_devices(DeviceFlow::Capture, config.hide_bluetooth_hfp)
+            .unwrap_or_default();
+
+        // Auto-pick sensible defaults on first launch if config is empty
+        auto_suggest_initial_bindings(&mut config, &render_devices, &capture_devices);
+
+        let engine = StereoEngine::new(&config);
+        if config.auto_start_engine {
+            engine.set_running(true);
+        }
+
+        let allow_quit = Arc::new(AtomicBool::new(false));
+        let tray = match TrayController::new(
+            cc.egui_ctx.clone(),
+            hwnd_raw,
+            Arc::clone(&engine.params),
+            Arc::clone(&allow_quit),
+        ) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("System tray unavailable: {e}");
+                None
+            }
+        };
+
+        let left_hw_vol = get_endpoint_volume(&config.left_device.endpoint_id);
+        let right_hw_vol = get_endpoint_volume(&config.right_device.endpoint_id);
+
+        Self {
+            start_hidden_pending: start_minimized_arg || config.start_minimized,
+            config,
+            engine,
+            tray,
+            render_devices,
+            capture_devices,
+            last_dev_version: 0,
+            last_vol_poll: Instant::now(),
+            left_hw_vol,
+            right_hw_vol,
+            status_toast: None,
+            allow_quit,
+            hwnd_raw,
+        }
+    }
+
+    fn refresh_devices(&mut self) {
+        self.render_devices =
+            list_active_devices(DeviceFlow::Render, self.config.hide_bluetooth_hfp)
+                .unwrap_or_default();
+        self.capture_devices =
+            list_active_devices(DeviceFlow::Capture, self.config.hide_bluetooth_hfp)
+                .unwrap_or_default();
+    }
+
+    fn sync_config_and_save(&mut self) {
+        self.engine.params.apply_config(&self.config);
+        if let Err(e) = self.config.save() {
+            self.set_toast(format!("儲存設定失敗: {e}"));
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn handle_tray_commands(&mut self, ctx: &egui::Context) {
+        let mut cmds = Vec::new();
+        if let Some(ref tray) = self.tray {
+            while let Some(c) = tray.try_recv() {
+                cmds.push(c);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    restore_win32_window(self.hwnd_raw);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::ToggleRunning => {
+                    // Already toggled immediately in tray callback; keep UI toast helpful
+                    self.set_toast(if self.engine.is_running() {
+                        "True Stereo 引擎已啟動"
+                    } else {
+                        "True Stereo 引擎已暫停"
+                    });
+                }
+                TrayCommand::ToggleSwapLr => {
+                    // Sync config with the already-flipped atomic param and persist
+                    self.config.swap_lr = self.engine.params.swap_lr.load(Ordering::Relaxed);
+                    let _ = self.config.save();
+                }
+                TrayCommand::Quit => {
+                    self.allow_quit.store(true, Ordering::Release);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn hide_to_tray(&self, ctx: &egui::Context) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd_raw as *mut _), SW_HIDE);
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+}
+
+impl eframe::App for TrueStereoApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.start_hidden_pending {
+            self.start_hidden_pending = false;
+            self.hide_to_tray(ctx);
+            return;
+        }
+
+        self.handle_tray_commands(ctx);
+
+        // Minimize to system tray on window X click (so audio keeps running silently!)
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_quit.load(Ordering::Acquire)
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            return;
+        }
+
+        let snap = self.engine.snapshot();
+
+        // Auto-refresh UI device list whenever Windows fires a hot-plug event (zero manual refresh!)
+        if snap.device_list_version != self.last_dev_version {
+            self.last_dev_version = snap.device_list_version;
+            self.refresh_devices();
+        }
+
+        // Periodically poll hardware endpoint volume (1 Hz, non-RT UI thread)
+        if self.last_vol_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_vol_poll = Instant::now();
+            self.left_hw_vol = get_endpoint_volume(&self.config.left_device.endpoint_id);
+            self.right_hw_vol = get_endpoint_volume(&self.config.right_device.endpoint_id);
+        }
+
+        // Smooth 20 FPS telemetry & VU meter updates while window is visible
+        ctx.request_repaint_after(Duration::from_millis(50));
+
+        let mut config_changed = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
+            .show(ctx, |ui| {
+                // ===== Top Header Bar =====
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("TRUE STEREO")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(6.0);
+                            badge(
+                                ui,
+                                if snap.all_memory_locked {
+                                    format!(
+                                        "RAM 實體鎖定 ({} KB)",
+                                        snap.total_locked_bytes / 1024
+                                    )
+                                } else {
+                                    "RAM 未鎖定".into()
+                                },
+                                if snap.all_memory_locked {
+                                    COLOR_OK
+                                } else {
+                                    COLOR_WARN
+                                },
+                            );
+                            if snap.left.mmcss_active || snap.right.mmcss_active {
+                                badge(ui, "Pro Audio 即時排程".into(), COLOR_LEFT);
+                            }
+                        });
+                        ui.label(
+                            RichText::new("雙音訊設備原生級立體聲聚合引擎 • 動態 ASRC 時鐘鎖定 • 免手動 Refresh")
+                                .size(12.0)
+                                .color(COLOR_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let running = self.engine.is_running();
+                        let btn_text = if running {
+                            "● 引擎運作中 (點擊暫停)"
+                        } else {
+                            "▶ 啟動 True Stereo"
+                        };
+                        let btn_fill = if running {
+                            Color32::from_rgb(21, 128, 61)
+                        } else {
+                            Color32::from_rgb(37, 99, 235)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(btn_text).size(13.5).strong().color(Color32::WHITE),
+                                )
+                                .fill(btn_fill)
+                                .min_size(Vec2::new(178.0, 34.0))
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            self.engine.set_running(!running);
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // ===== 1. Virtual Input Source Card =====
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("1. 虛擬雙聲道輸入來源 (Windows 系統播放目標)")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                state_pill(ui, snap.capture_state);
+                                if snap.capture_sr > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{} Hz", snap.capture_sr))
+                                            .size(11.5)
+                                            .color(COLOR_MUTED),
+                                    );
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("擷取模式:").color(COLOR_MUTED));
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.capture_mode,
+                                    CaptureMode::DirectCapture,
+                                    "直接擷取 (CABLE Output — 推薦低延遲)",
+                                )
+                                .changed()
+                            {
+                                self.config.input_device = DeviceBinding::default();
+                                config_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.capture_mode,
+                                    CaptureMode::LoopbackRender,
+                                    "Loopback 監聽 (任意播放裝置)",
+                                )
+                                .changed()
+                            {
+                                self.config.input_device = DeviceBinding::default();
+                                config_changed = true;
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        let source_list = match self.config.capture_mode {
+                            CaptureMode::DirectCapture => &self.capture_devices,
+                            CaptureMode::LoopbackRender => &self.render_devices,
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("來源端點:").color(COLOR_MUTED));
+                            let selected_text = if self.config.input_device.is_empty() {
+                                "— 請選擇虛擬音訊來源 —".to_string()
+                            } else {
+                                self.config.input_device.friendly_name.clone()
+                            };
+                            egui::ComboBox::from_id_salt("input_source_combo")
+                                .width(430.0)
+                                .selected_text(selected_text)
+                                .show_ui(ui, |ui| {
+                                    for dev in source_list {
+                                        let is_sel = self.config.input_device.endpoint_id
+                                            == dev.endpoint_id;
+                                        if ui.selectable_label(is_sel, dev.display_label()).clicked()
+                                        {
+                                            self.config.input_device = dev.to_binding();
+                                            config_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        let has_virtual = source_list
+                            .iter()
+                            .any(|d| d.transport == TransportKind::Virtual);
+                        if !has_virtual {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("提示：尚未偵測到 VB-Cable 等虛擬裝置。建議安裝 VB-Cable（並將 CABLE Input 改名為 True Stereo 設為 Windows 預設播放裝置），或在上方切換為 Loopback 監聽模式。")
+                                    .size(11.5)
+                                    .color(COLOR_WARN),
+                            );
+                        }
+
+                        if !snap.capture_error.is_empty()
+                            && snap.capture_state != WorkerState::Streaming
+                        {
+                            ui.label(
+                                RichText::new(format!("狀態訊息: {}", snap.capture_error))
+                                    .size(11.5)
+                                    .color(COLOR_WARN),
+                            );
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // ===== 2. Dual Independent L / R Speaker Cards =====
+                    ui.columns(2, |cols| {
+                        // Left Channel Card
+                        let changed_l = render_channel_card(
+                            &mut cols[0],
+                            "LEFT 左聲道設備",
+                            COLOR_LEFT,
+                            "left_dev_combo",
+                            &mut self.config.left_device,
+                            &self.render_devices,
+                            &snap.left,
+                            self.left_hw_vol,
+                        );
+                        if changed_l {
+                            config_changed = true;
+                        }
+
+                        // Right Channel Card
+                        let changed_r = render_channel_card(
+                            &mut cols[1],
+                            "RIGHT 右聲道設備",
+                            COLOR_RIGHT,
+                            "right_dev_combo",
+                            &mut self.config.right_device,
+                            &self.render_devices,
+                            &snap.right,
+                            self.right_hw_vol,
+                        );
+                        if changed_r {
+                            config_changed = true;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // ===== 3. Quick Controls & Built-in L/R Verification =====
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("2. 雙聲道模式與快速校驗")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .button("對齊左右硬體音量至 100%")
+                                    .on_hover_text(
+                                        "將左右實體設備的 Windows 硬體音量統一設為 100% 並取消靜音，確保左右出力一致，平時直接用系統總音量控制。",
+                                    )
+                                    .clicked()
+                                {
+                                    let r1 = set_endpoint_volume(
+                                        &self.config.left_device.endpoint_id,
+                                        1.0,
+                                        false,
+                                    );
+                                    let r2 = set_endpoint_volume(
+                                        &self.config.right_device.endpoint_id,
+                                        1.0,
+                                        false,
+                                    );
+                                    self.left_hw_vol =
+                                        get_endpoint_volume(&self.config.left_device.endpoint_id);
+                                    self.right_hw_vol =
+                                        get_endpoint_volume(&self.config.right_device.endpoint_id);
+                                    if r1.is_ok() && r2.is_ok() {
+                                        self.set_toast("已將左右實體喇叭硬體音量對齊至 100%");
+                                    } else {
+                                        self.set_toast("部分設備尚未綁定或無法設定硬體音量");
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("聲道輸出:").color(COLOR_MUTED));
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.channel_mode,
+                                    ChannelMapMode::DuplicateBoth,
+                                    "單體喇叭最佳化 (L→L+R / R→L+R)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.channel_mode,
+                                    ChannelMapMode::StrictSingleSide,
+                                    "嚴格單邊 (L→L / R→R)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .checkbox(&mut self.config.swap_lr, "左右互換 (Swap L/R)")
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("延遲策略:").color(COLOR_MUTED));
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.latency_profile,
+                                    LatencyProfile::UltraLow,
+                                    "極致低延遲 (~6ms)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.latency_profile,
+                                    LatencyProfile::Balanced,
+                                    "原生平衡 (~10ms 推薦)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.latency_profile,
+                                    LatencyProfile::Safe,
+                                    "高餘裕穩定 (~20ms)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("左右聲道測試音:").color(COLOR_MUTED));
+                            let mut tone = self.engine.test_tone();
+                            let prev = tone;
+                            ui.selectable_value(&mut tone, TestToneMode::Off, "關閉");
+                            ui.selectable_value(&mut tone, TestToneMode::LeftOnly, "只播左耳 (440Hz)");
+                            ui.selectable_value(&mut tone, TestToneMode::RightOnly, "只播右耳 (554Hz)");
+                            ui.selectable_value(&mut tone, TestToneMode::Alternating, "左右輪流校驗");
+                            if tone != prev {
+                                self.engine.set_test_tone(tone);
+                                if tone != TestToneMode::Off && !self.engine.is_running() {
+                                    self.engine.set_running(true);
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    // ===== 4. Advanced Collapsible Section (Hidden by default for clean wired UX) =====
+                    card_frame().show(ui, |ui| {
+                        egui::CollapsingHeader::new(
+                            RichText::new("進階微調與系統設定（手動延遲補償 / 增益平衡 / 開機自啟）")
+                                .strong()
+                                .color(Color32::from_rgb(203, 213, 225)),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("雙 USB / 有線設備預設為 0.0 ms 即可；若未來改接藍牙或不同型號混搭，可在此以 0.1 ms 精度補償固定延遲差。")
+                                    .size(11.5)
+                                    .color(COLOR_MUTED),
+                            );
+                            ui.add_space(4.0);
+
+                            egui::Grid::new("adv_grid")
+                                .num_columns(3)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("左聲道手動延遲 (ms):");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.config.left_delay_ms,
+                                                0.0..=250.0,
+                                            )
+                                            .step_by(0.1)
+                                            .suffix(" ms"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    if ui.button("歸零").clicked() {
+                                        self.config.left_delay_ms = 0.0;
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("右聲道手動延遲 (ms):");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.config.right_delay_ms,
+                                                0.0..=250.0,
+                                            )
+                                            .step_by(0.1)
+                                            .suffix(" ms"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    if ui.button("歸零").clicked() {
+                                        self.config.right_delay_ms = 0.0;
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("主輸出增益 Trim (dB):");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.config.master_trim_db,
+                                                -24.0..=6.0,
+                                            )
+                                            .step_by(0.5)
+                                            .suffix(" dB"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    if ui.button("0 dB").clicked() {
+                                        self.config.master_trim_db = 0.0;
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("左 / 右獨立平衡 Trim (dB):");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.config.left_trim_db)
+                                                    .speed(0.1)
+                                                    .range(-12.0..=12.0)
+                                                    .prefix("L: ")
+                                                    .suffix(" dB"),
+                                            )
+                                            .changed()
+                                        {
+                                            config_changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.config.right_trim_db)
+                                                    .speed(0.1)
+                                                    .range(-12.0..=12.0)
+                                                    .prefix("R: ")
+                                                    .suffix(" dB"),
+                                            )
+                                            .changed()
+                                        {
+                                            config_changed = true;
+                                        }
+                                    });
+                                    if ui.button("重設").clicked() {
+                                        self.config.left_trim_db = 0.0;
+                                        self.config.right_trim_db = 0.0;
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .checkbox(&mut self.config.left_invert, "左聲道反相 (Invert L)")
+                                    .changed()
+                                {
+                                    config_changed = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.config.right_invert, "右聲道反相 (Invert R)")
+                                    .changed()
+                                {
+                                    config_changed = true;
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.config.hide_bluetooth_hfp,
+                                        "自動過濾藍牙免持 (HFP) 端點",
+                                    )
+                                    .changed()
+                                {
+                                    self.refresh_devices();
+                                    config_changed = true;
+                                }
+                            });
+
+                            ui.separator();
+
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut self.config.start_with_windows,
+                                        "隨 Windows 開機自動啟動（背景常駐）",
+                                    )
+                                    .changed()
+                                {
+                                    match set_windows_autostart(self.config.start_with_windows) {
+                                        Ok(()) => {
+                                            self.set_toast(if self.config.start_with_windows {
+                                                "已啟用開機自動啟動"
+                                            } else {
+                                                "已關閉開機自動啟動"
+                                            });
+                                        }
+                                        Err(e) => {
+                                            self.set_toast(format!("設定開機自啟失敗: {e}"));
+                                            self.config.start_with_windows =
+                                                !self.config.start_with_windows;
+                                        }
+                                    }
+                                    config_changed = true;
+                                }
+
+                                if ui
+                                    .checkbox(&mut self.config.auto_start_engine, "開啟程式自動啟動引擎")
+                                    .changed()
+                                {
+                                    config_changed = true;
+                                }
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("完全結束程式").clicked() {
+                                        self.allow_quit.store(true, Ordering::Release);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                });
+                            });
+                        });
+                    });
+
+                    if let Some((ref msg, ts)) = self.status_toast {
+                        if ts.elapsed() < Duration::from_secs(4) {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(msg).color(COLOR_LEFT).size(12.0));
+                        }
+                    }
+                });
+            });
+
+        if config_changed {
+            self.sync_config_and_save();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_channel_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    accent: Color32,
+    combo_id: &str,
+    binding: &mut DeviceBinding,
+    devices: &[AudioDeviceInfo],
+    snap: &ChannelSnapshot,
+    hw_vol: Option<(f32, bool)>,
+) -> bool {
+    let mut changed = false;
+
+    card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong().size(14.5).color(accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                state_pill(ui, snap.state);
+            });
+        });
+
+        ui.add_space(6.0);
+
+        let selected_label = if binding.is_empty() {
+            "— 請選擇實體音訊設備 —".to_string()
+        } else {
+            binding.friendly_name.clone()
+        };
+
+        egui::ComboBox::from_id_salt(combo_id)
+            .width(ui.available_width() - 8.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for dev in devices {
+                    let is_sel = binding.endpoint_id == dev.endpoint_id;
+                    if ui.selectable_label(is_sel, dev.display_label()).clicked() {
+                        *binding = dev.to_binding();
+                        changed = true;
+                    }
+                }
+            });
+
+        ui.add_space(8.0);
+
+        // Live VU Meter Bar
+        let meter_val = snap.peak_level.clamp(0.0, 1.0);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, Rounding::same(4.0), Color32::from_rgb(15, 23, 42));
+        if meter_val > 0.002 {
+            let mut fill_rect = rect;
+            fill_rect.max.x = rect.min.x + rect.width() * meter_val;
+            painter.rect_filled(fill_rect, Rounding::same(4.0), accent);
+        }
+
+        ui.add_space(8.0);
+
+        // Live Telemetry Grid
+        egui::Grid::new(format!("{combo_id}_stats"))
+            .num_columns(2)
+            .spacing([12.0, 3.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("介面 / 取樣率:").size(11.5).color(COLOR_MUTED));
+                let mode_tag = if snap.low_latency_mode {
+                    "低延遲"
+                } else {
+                    "標準共享"
+                };
+                let sr_str = if snap.sample_rate > 0 {
+                    format!(
+                        "{} • {} Hz ({})",
+                        snap.transport.label(),
+                        snap.sample_rate,
+                        mode_tag
+                    )
+                } else {
+                    "—".into()
+                };
+                ui.label(RichText::new(sr_str).size(11.5).color(Color32::WHITE));
+                ui.end_row();
+
+                ui.label(RichText::new("緩衝延遲:").size(11.5).color(COLOR_MUTED));
+                ui.label(
+                    RichText::new(format!("{:.1} ms (目標 {:.1} ms)", snap.buffer_ms, snap.target_ms))
+                        .size(11.5)
+                        .color(Color32::WHITE),
+                );
+                ui.end_row();
+
+                ui.label(RichText::new("ASRC 時鐘補償:").size(11.5).color(COLOR_MUTED));
+                ui.label(
+                    RichText::new(format!("{:+.1} ppm", snap.drift_ppm))
+                        .size(11.5)
+                        .color(accent),
+                );
+                ui.end_row();
+
+                ui.label(RichText::new("硬體音量 / 穩定度:").size(11.5).color(COLOR_MUTED));
+                let vol_txt = match hw_vol {
+                    Some((v, true)) => format!("靜音 ({:.0}%)", v * 100.0),
+                    Some((v, false)) => format!("{:.0}%", v * 100.0),
+                    None => "—".into(),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} • 欠載 {} • 自癒 {}",
+                        vol_txt, snap.underruns, snap.recoveries
+                    ))
+                    .size(11.5)
+                    .color(if snap.underruns == 0 {
+                        COLOR_OK
+                    } else {
+                        COLOR_WARN
+                    }),
+                );
+                ui.end_row();
+            });
+
+        if !snap.last_error.is_empty() && snap.state != WorkerState::Streaming {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&snap.last_error)
+                    .size(11.0)
+                    .color(COLOR_WARN),
+            );
+        }
+    });
+
+    changed
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(COLOR_BG_CARD)
+        .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(12.0)
+}
+
+fn badge(ui: &mut egui::Ui, text: String, color: Color32) {
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, color))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
+        });
+}
+
+fn state_pill(ui: &mut egui::Ui, st: WorkerState) {
+    let color = match st {
+        WorkerState::Streaming => COLOR_OK,
+        WorkerState::Syncing | WorkerState::Initializing | WorkerState::Searching => COLOR_WARN,
+        WorkerState::Recovering => COLOR_ERR,
+        WorkerState::Idle => COLOR_MUTED,
+    };
+    badge(ui, st.label().to_string(), color);
+}
+
+fn configure_fonts_and_style(ctx: &egui::Context) {
+    // Load native Windows Traditional Chinese font (Microsoft JhengHei)
+    let mut fonts = FontDefinitions::default();
+    let candidate_paths = [
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\mingliu.ttc",
+    ];
+    for path in candidate_paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("win_cjk".to_owned(), FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "win_cjk".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("win_cjk".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(15, 19, 27);
+    visuals.window_fill = Color32::from_rgb(15, 19, 27);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 41, 56);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 58, 79);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
+    ctx.set_visuals(visuals);
+}
+
+/// On fresh install, smartly auto-detect VB-Cable / "True Stereo" virtual endpoint
+/// and "LEFT" / "RIGHT" named speakers (such as A1 LEFT & A1 RIGHT).
+fn auto_suggest_initial_bindings(
+    cfg: &mut AppConfig,
+    renders: &[AudioDeviceInfo],
+    captures: &[AudioDeviceInfo],
+) {
+    if cfg.input_device.is_empty() {
+        if let Some(vc) = captures
+            .iter()
+            .find(|d| d.transport == TransportKind::Virtual)
+        {
+            cfg.capture_mode = CaptureMode::DirectCapture;
+            cfg.input_device = vc.to_binding();
+        } else if let Some(vr) = renders
+            .iter()
+            .find(|d| d.transport == TransportKind::Virtual)
+        {
+            cfg.capture_mode = CaptureMode::LoopbackRender;
+            cfg.input_device = vr.to_binding();
+        }
+    }
+
+    if cfg.left_device.is_empty() {
+        if let Some(left) = renders.iter().find(|d| {
+            let up = d.friendly_name.to_uppercase();
+            d.transport != TransportKind::Virtual && (up.contains("LEFT") || up.contains("左"))
+        }) {
+            cfg.left_device = left.to_binding();
+        }
+    }
+
+    if cfg.right_device.is_empty() {
+        if let Some(right) = renders.iter().find(|d| {
+            let up = d.friendly_name.to_uppercase();
+            d.transport != TransportKind::Virtual && (up.contains("RIGHT") || up.contains("右"))
+        }) {
+            cfg.right_device = right.to_binding();
+        }
+    }
+}

@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local logs / temporary files
+*.log
+*.tmp
