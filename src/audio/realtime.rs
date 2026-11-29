@@ -12,7 +12,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
-    GetCurrentProcess, AVRT_PRIORITY_CRITICAL,
+    GetCurrentProcess, SetPriorityClass, AVRT_PRIORITY_CRITICAL, HIGH_PRIORITY_CLASS,
 };
 
 /// Atomic f32 wrapper for zero-lock real-time parameter & telemetry sharing.
@@ -74,6 +74,11 @@ pub fn qpc_now_seconds() -> f64 {
         let _ = QueryPerformanceCounter(&mut counter);
         counter as f64 / freq as f64
     }
+}
+
+/// Elevate the True Stereo process priority so heavy games / anti-cheat loaders cannot starve audio.
+pub fn boost_process_priority() -> bool {
+    unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS).is_ok() }
 }
 
 /// Expand process working set quota so `VirtualLock` succeeds reliably for audio buffers.
@@ -312,6 +317,18 @@ impl PinnedSpscRingBuffer {
         let w = self.write_pos.0.load(Ordering::Acquire);
         let r = self.read_pos.0.load(Ordering::Acquire);
         w.wrapping_sub(r)
+    }
+
+    /// Monotonic total samples ever written by the producer.
+    #[inline]
+    pub fn total_written(&self) -> usize {
+        self.write_pos.0.load(Ordering::Acquire)
+    }
+
+    /// Monotonic total samples ever consumed by the consumer.
+    #[inline]
+    pub fn total_read(&self) -> usize {
+        self.read_pos.0.load(Ordering::Acquire)
     }
 
     /// Number of free slots available for writing.

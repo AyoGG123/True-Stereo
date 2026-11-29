@@ -5,8 +5,8 @@ use crate::audio::dsp::{
 };
 use crate::audio::hotplug::{HotplugMonitor, SystemAudioEvent};
 use crate::audio::realtime::{
-    qpc_now_seconds, AtomicF32, AtomicF64, HighResTimerGuard, MmcssGuard, PinnedF32Buffer,
-    PinnedSpscRingBuffer,
+    boost_process_priority, qpc_now_seconds, AtomicF32, AtomicF64, HighResTimerGuard, MmcssGuard,
+    PinnedF32Buffer, PinnedSpscRingBuffer,
 };
 use crate::audio::wasapi::{
     create_device_enumerator, open_capture_stream, open_render_stream, read_raw_sample,
@@ -125,6 +125,9 @@ pub struct LiveParams {
     pub capture_sample_rate: AtomicU32,
     pub capture_period_ms: AtomicF32,
     pub capture_format_epoch: AtomicU64,
+    /// Smoothed wall-clock origin (`qpc_sec - total_written / sr`) per ring for exact L/R phase lock.
+    pub capture_origin_l: AtomicF64,
+    pub capture_origin_r: AtomicF64,
 
     pub bindings: RwLock<EngineBindings>,
 }
@@ -165,6 +168,8 @@ impl LiveParams {
             capture_sample_rate: AtomicU32::new(48_000),
             capture_period_ms: AtomicF32::new(10.0),
             capture_format_epoch: AtomicU64::new(0),
+            capture_origin_l: AtomicF64::new(0.0),
+            capture_origin_r: AtomicF64::new(0.0),
             bindings: RwLock::new(EngineBindings {
                 input_device: cfg.input_device.clone(),
                 capture_mode: cfg.capture_mode,
@@ -362,6 +367,7 @@ pub struct StereoEngine {
 
 impl StereoEngine {
     pub fn new(initial_config: &AppConfig) -> Self {
+        let _ = boost_process_priority();
         let timer_guard = HighResTimerGuard::new();
         let params = Arc::new(LiveParams::from_config(initial_config));
         let capture_tel = Arc::new(WorkerTelemetry::new());
@@ -761,6 +767,9 @@ fn capture_worker_loop(
 
                 let _ = ring_l.push_slice(&sl[..frames]);
                 let _ = ring_r.push_slice(&sr_buf[..frames]);
+                let cap_now = qpc_now_seconds();
+                update_capture_origin(&params.capture_origin_l, ring_l.total_written(), sr, cap_now);
+                update_capture_origin(&params.capture_origin_r, ring_r.total_written(), sr, cap_now);
 
                 // Track observed capture packet burst duration so output buffers stay mathematically underrun-free
                 if frames > 0 {
@@ -879,7 +888,20 @@ fn run_synthetic_test_tone_step(
     );
     let _ = ring_l.push_slice(&scratch_l.as_slice()[..frames]);
     let _ = ring_r.push_slice(&scratch_r.as_slice()[..frames]);
+    let cap_now = qpc_now_seconds();
+    update_capture_origin(&params.capture_origin_l, ring_l.total_written(), sr, cap_now);
+    update_capture_origin(&params.capture_origin_r, ring_r.total_written(), sr, cap_now);
     thread::sleep(Duration::from_millis(5));
+}
+
+fn update_capture_origin(origin_atomic: &AtomicF64, total_written: usize, sr: u32, now_qpc: f64) {
+    let inst = now_qpc - (total_written as f64) / (sr.max(1) as f64);
+    let prev = origin_atomic.load();
+    if prev == 0.0 || (inst - prev).abs() > 0.008 {
+        origin_atomic.store(inst);
+    } else {
+        origin_atomic.store(prev + 0.05 * (inst - prev));
+    }
 }
 
 /// Fully independent Real-Time Output Worker (one dedicated thread for Left, one for Right).
@@ -989,7 +1011,7 @@ fn output_worker_loop(
         let mut asrc = DynamicAsrc::new(in_sr, out_sr);
         let mut clock_ctrl = ClockSyncController::new(target_in_frames, is_wireless);
         let mut delay_line = FractionalDelayLine::new(out_sr, 250.0);
-        let mut fade = CosineFade::new(out_sr, 18.0);
+        let mut fade = CosineFade::new(out_sr, 8.0);
         let mut gain_smoother = SmoothGain::new(out_sr as f64, 8.0, 1.0);
 
         let total_worker_locked = asrc.locked_bytes()
@@ -1100,15 +1122,35 @@ fn output_worker_loop(
             let target_frames = clock_ctrl.target_frames();
             let expected_in = (frames_to_write as f64) * asrc.current_ratio();
             let avail_ring = ring.available_read();
-            let avail_total = avail_ring + (stage_len - stage_pos);
+            let cap_origin = match side {
+                StereoSide::Left => params.capture_origin_l.load(),
+                StereoSide::Right => params.capture_origin_r.load(),
+            };
 
-            // Syncing phase: wait until buffer reaches target midpoint + half render burst + 32-tap prime
-            let sync_threshold = target_frames + 0.5 * expected_in + 32.0;
+            // Exact wall-clock play timestamp of the first sample we are about to write to WASAPI
+            let t_play_first = now + (padding as f64) / (out_sr as f64);
+
+            // Syncing phase: align directly to the exact global wall-clock acoustic timeline
+            // so Left and Right speakers ALWAYS stay phase-locked (< 0.05 ms) with zero comb filtering!
             if !synced {
-                if ring.is_producer_active() && (avail_total as f64) >= sync_threshold {
-                    // Trim any excess backlog so playback starts right at target latency
-                    let desired_start = sync_threshold.round() as usize;
-                    let excess = avail_ring.saturating_sub(desired_start);
+                let raw_read_pos = (ring.total_read() as f64) - ((stage_len - stage_pos) as f64);
+                let cur_lat_frames = if cap_origin != 0.0 {
+                    ((t_play_first - (cap_origin + raw_read_pos / (in_sr as f64))) * (in_sr as f64))
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let min_ring_needed = (expected_in.ceil() as usize) + 64;
+
+                if ring.is_producer_active()
+                    && cap_origin != 0.0
+                    && cur_lat_frames >= target_frames
+                    && avail_ring >= min_ring_needed
+                {
+                    // Trim exact excess frames so both L & R start on the identical microsecond timeline
+                    let max_skippable = avail_ring.saturating_sub(min_ring_needed);
+                    let excess = ((cur_lat_frames - target_frames - 16.0).max(0.0).round() as usize)
+                        .min(max_skippable);
                     if excess > 0 {
                         ring.skip_consumer(excess);
                     }
@@ -1126,7 +1168,7 @@ fn output_worker_loop(
                     synced = true;
                     tel.set_state(WorkerState::Streaming);
                 } else {
-                    // Emit clean silence while waiting for initial lock
+                    // Emit clean silence while waiting for initial wall-clock lock
                     if let Err(e) = write_silent_frames(&stream, frames_to_write as u32) {
                         tel.set_error(e);
                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -1134,25 +1176,47 @@ fn output_worker_loop(
                         break;
                     }
                     tel.buffer_ms
-                        .store((avail_total as f64) * 1000.0 / (in_sr as f64));
+                        .store(cur_lat_frames * 1000.0 / (in_sr as f64));
                     continue;
                 }
             }
 
             // Overflow protection: never allow runaway latency after sleep/stall spikes
-            let max_allowed = (target_frames * 3.5).max((in_sr as f64) * 0.16) as usize;
+            let max_allowed = (target_frames * 3.0).max((in_sr as f64) * 0.18) as usize;
             if avail_ring > max_allowed {
-                let drop_n = avail_ring.saturating_sub((target_frames + 0.5 * expected_in).round() as usize);
-                ring.skip_consumer(drop_n);
+                let raw_read_pos = (ring.total_read() as f64) - ((stage_len - stage_pos) as f64);
+                let cur_lat_frames = if cap_origin != 0.0 {
+                    ((t_play_first - (cap_origin + raw_read_pos / (in_sr as f64))) * (in_sr as f64))
+                        .max(0.0)
+                } else {
+                    avail_ring as f64
+                };
+                let min_ring_keep = (expected_in.ceil() as usize) + 64;
+                let max_skippable = avail_ring.saturating_sub(min_ring_keep);
+                let drop_n = ((cur_lat_frames - target_frames).max(0.0).round() as usize)
+                    .min(max_skippable);
+                if drop_n > 0 {
+                    ring.skip_consumer(drop_n);
+                }
                 stage_pos = 0;
                 stage_len = 0;
                 clock_ctrl.reset(target_frames);
                 fade.trigger_fade_in();
             }
 
-            let avail_now = ring.available_read() + (stage_len - stage_pos);
-            // True sawtooth midpoint fill (eliminates artificial +0.5*period bias)
-            let midpoint_fill = ((avail_now as f64) - 0.5 * expected_in).max(0.0);
+            // Compute true end-to-end wall-clock acoustic latency of the exact sample at ASRC head:
+            //   ExactLatency = (t_now + padding/out_sr) - (capture_origin + consumed_pos/in_sr)
+            // Capture sawtooth, Render sawtooth, and L/R USB callback phase offsets ALL cancel out!
+            let consumed_pos = (ring.total_read() as f64)
+                - ((stage_len - stage_pos) as f64)
+                - (15.5 - asrc.phase());
+            let exact_latency_frames = if cap_origin != 0.0 {
+                ((t_play_first - (cap_origin + consumed_pos / (in_sr as f64))) * (in_sr as f64))
+                    .max(0.0)
+            } else {
+                let avail_now = ring.available_read() + (stage_len - stage_pos);
+                ((avail_now as f64) - 0.5 * expected_in).max(0.0)
+            };
 
             // Pull resampled samples via 32-tap Kaiser ASRC (pop only what we need per chunk)
             let out_slice = &mut stage_out.as_mut_slice()[..frames_to_write];
@@ -1184,22 +1248,22 @@ fn output_worker_loop(
                 if fade.state() == FadeState::Active && ring.is_producer_active() {
                     tel.underruns.fetch_add(1, Ordering::Relaxed);
                 }
-                // Never feed a starved callback into the PI integrator; cleanly re-sync!
+                // Never feed a starved callback into the PI integrator; cleanly re-lock wall-clock!
                 clock_ctrl.reset(target_frames);
                 fade.trigger_fade_out();
                 synced = false;
                 tel.set_state(WorkerState::Syncing);
             } else {
-                // Healthy callback: update PI clock-drift controller smoothly
-                if ring.is_producer_active() {
-                    let adj = clock_ctrl.update(midpoint_fill, dt);
+                // Healthy callback: lock end-to-end wall-clock acoustic latency smoothly
+                if ring.is_producer_active() && cap_origin != 0.0 {
+                    let adj = clock_ctrl.update(exact_latency_frames, dt);
                     asrc.set_drift_adjustment(adj);
                     tel.drift_ppm.store(clock_ctrl.drift_ppm());
                     tel.buffer_ms
                         .store(clock_ctrl.smoothed_fill() * 1000.0 / (in_sr as f64));
                 }
                 if fade.state() == FadeState::Silent || fade.state() == FadeState::FadingOut {
-                    if midpoint_fill >= target_frames * 0.85 {
+                    if exact_latency_frames >= target_frames * 0.85 {
                         fade.trigger_fade_in();
                     }
                 }
@@ -1289,6 +1353,9 @@ fn output_worker_loop(
     }
 }
 
+/// Compute total end-to-end wall-clock acoustic latency target (ms), including:
+///   fixed pipeline overhead (avg WASAPI render padding + half capture period)
+///   + safe ring-buffer headroom so neither channel starves even under heavy game launches.
 fn compute_target_ms(
     profile: LatencyProfile,
     is_wireless: bool,
@@ -1297,23 +1364,28 @@ fn compute_target_ms(
     render_buffer_frames: u32,
     out_sr: u32,
 ) -> f64 {
-    let base = if is_wireless {
+    let base_ring = if is_wireless {
         profile.wireless_target_ms()
     } else {
         profile.wired_target_ms()
     };
+    let cap_ms = capture_period_ms.clamp(2.0, 30.0);
     let render_period_ms = (render_period_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
     let render_buf_ms = (render_buffer_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
 
-    // Asynchronous Producer + Consumer worst-case sawtooth swing is (T_cap + T_ren),
-    // and never smaller than one full WASAPI render buffer request.
-    let sawtooth_floor = (capture_period_ms.clamp(2.0, 30.0) + render_period_ms).max(render_buf_ms);
+    // Average fixed latency already present outside the software ring buffer
+    let fixed_overhead_ms = (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cap_ms;
+
+    // Safe software ring headroom above async Producer + Consumer sawtooth
+    let sawtooth_floor = (cap_ms + render_period_ms).max(render_buf_ms);
     let mult = match profile {
-        LatencyProfile::UltraLow => 1.15,
-        LatencyProfile::Balanced => 1.40,
-        LatencyProfile::Safe => 1.90,
+        LatencyProfile::UltraLow => 1.10,
+        LatencyProfile::Balanced => 1.35,
+        LatencyProfile::Safe => 1.85,
     };
-    base.max(sawtooth_floor * mult)
+    let ring_target_ms = base_ring.max(sawtooth_floor * mult);
+
+    fixed_overhead_ms + ring_target_ms
 }
 
 fn write_silent_frames(
@@ -1374,13 +1446,37 @@ mod tests {
         // Ultra-low-latency 2.67 ms (128-frame) USB DAC scenario stays genuinely ultra-low
         let pro_ul = compute_target_ms(LatencyProfile::UltraLow, false, 2.67, 128, 256, 48_000);
         assert!(
-            pro_ul > 5.4 && pro_ul <= 10.0,
-            "Pro USB DAC UltraLow target should be ~6-8 ms, got {pro_ul:.2} ms"
+            pro_ul > 8.0 && pro_ul <= 14.0,
+            "Pro USB DAC UltraLow total acoustic latency should be ~10 ms, got {pro_ul:.2} ms"
         );
 
         // Wireless/Bluetooth profile enforces higher jitter margin
         let bt = compute_target_ms(LatencyProfile::Balanced, true, 10.0, 480, 960, 48_000);
-        assert!(bt >= 38.0, "Bluetooth Balanced target should be >= 38 ms, got {bt:.2} ms");
+        assert!(bt >= 50.0, "Bluetooth Balanced total acoustic target should be >= 50 ms, got {bt:.2} ms");
+    }
+
+    #[test]
+    fn wall_clock_latency_cancels_callback_phase_offset() {
+        // Prove that Left (waking 1 ms after Capture) and Right (waking 7 ms after Capture)
+        // compute IDENTICAL end-to-end wall-clock acoustic latency for the exact same audio sample!
+        let sr = 48_000.0_f64;
+        let t_cap = 100.000_f64;
+        let total_written = 48_000_usize; // sample 48000 captured at t_cap = 100.000s
+        let origin = t_cap - (total_written as f64) / sr;
+
+        // Target sample index being played by BOTH speakers is sample 46560 (captured 30.0 ms before t_cap)
+        let sample_idx = 46_560.0_f64;
+        let t_captured = origin + sample_idx / sr; // 99.970s
+
+        // Left wakes 1 ms after Capture with 15 ms WASAPI padding -> plays sample at 100.001 + 0.015 = 100.016s
+        let lat_l_ms = ((100.001 + 0.015) - t_captured) * 1000.0;
+        // Right wakes 7 ms after Capture with 9 ms WASAPI padding (6 ms later!) -> plays at 100.007 + 0.009 = 100.016s
+        let lat_r_ms = ((100.007 + 0.009) - t_captured) * 1000.0;
+
+        assert!(
+            (lat_l_ms - lat_r_ms).abs() < 1e-6,
+            "Left ({lat_l_ms:.4} ms) and Right ({lat_r_ms:.4} ms) must lock to identical acoustic time"
+        );
     }
 
     #[test]

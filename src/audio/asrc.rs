@@ -123,6 +123,11 @@ impl DynamicAsrc {
     }
 
     #[inline]
+    pub fn phase(&self) -> f64 {
+        self.phase
+    }
+
+    #[inline]
     pub fn push_input(&mut self, sample: f32) {
         self.history[self.hist_write & (TAPS - 1)] = sample;
         self.hist_write = self.hist_write.wrapping_add(1);
@@ -222,9 +227,9 @@ impl ClockSyncController {
                 target_frames: target,
                 smoothed_fill: target,
                 initialized: false,
-                ema_alpha: 0.02,
-                kp: 0.0012,
-                ki: 0.00020,
+                ema_alpha: 0.03,
+                kp: 0.0025,
+                ki: 0.00045,
                 integral: 0.0,
                 max_adj: 0.0025, // ±2500 ppm hard cap
                 last_adj: 0.0,
