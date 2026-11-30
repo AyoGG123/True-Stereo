@@ -66,6 +66,7 @@ pub enum TestToneMode {
     LeftOnly = 1,
     RightOnly = 2,
     Alternating = 3,
+    MonoPinkNoise = 4,
 }
 
 impl TestToneMode {
@@ -74,10 +75,14 @@ impl TestToneMode {
             1 => Self::LeftOnly,
             2 => Self::RightOnly,
             3 => Self::Alternating,
+            4 => Self::MonoPinkNoise,
             _ => Self::Off,
         }
     }
 }
+
+/// Sentinel fault code instructing an output worker to drain its ring buffer once (forces a real underrun).
+pub const FAULT_FORCE_STARVE: u32 = 9999;
 
 fn transport_to_u8(t: TransportKind) -> u8 {
     match t {
@@ -135,6 +140,9 @@ pub struct LiveParams {
     /// Each output worker's requested safe target total latency (ms); both sides lock to `max(L, R)` with zero split.
     pub left_req_target_ms: AtomicF64,
     pub right_req_target_ms: AtomicF64,
+    /// Optional one-shot stress fault injection per side (0 = none, 1..=500 = sleep N ms, 9999 = force starve).
+    pub inject_fault_l: AtomicU32,
+    pub inject_fault_r: AtomicU32,
 
     pub bindings: RwLock<EngineBindings>,
 }
@@ -181,6 +189,8 @@ impl LiveParams {
             ring_offset_r: AtomicI64::new(0),
             left_req_target_ms: AtomicF64::new(0.0),
             right_req_target_ms: AtomicF64::new(0.0),
+            inject_fault_l: AtomicU32::new(0),
+            inject_fault_r: AtomicU32::new(0),
             bindings: RwLock::new(EngineBindings {
                 input_device: cfg.input_device.clone(),
                 capture_mode: cfg.capture_mode,
@@ -515,6 +525,37 @@ impl StereoEngine {
         TestToneMode::from_u8(self.params.test_tone.load(Ordering::Relaxed))
     }
 
+    /// Inject a one-shot thread stall (`ms` milliseconds) on a single output worker to stress-test phase recovery.
+    pub fn inject_channel_stall(&self, side: StereoSide, ms: u32) {
+        let clamped = ms.clamp(1, 250);
+        match side {
+            StereoSide::Left => self.params.inject_fault_l.store(clamped, Ordering::Release),
+            StereoSide::Right => self.params.inject_fault_r.store(clamped, Ordering::Release),
+        }
+    }
+
+    /// Force a genuine single-channel buffer underrun (`hit_starve`) on the next callback to test zero-pop re-sync.
+    pub fn inject_channel_starve(&self, side: StereoSide) {
+        match side {
+            StereoSide::Left => self
+                .params
+                .inject_fault_l
+                .store(FAULT_FORCE_STARVE, Ordering::Release),
+            StereoSide::Right => self
+                .params
+                .inject_fault_r
+                .store(FAULT_FORCE_STARVE, Ordering::Release),
+        }
+    }
+
+    /// Reset underrun and auto-recovery counters back to zero (convenient after stress testing).
+    pub fn reset_counters(&self) {
+        self.left_tel.underruns.store(0, Ordering::Relaxed);
+        self.left_tel.recoveries.store(0, Ordering::Relaxed);
+        self.right_tel.underruns.store(0, Ordering::Relaxed);
+        self.right_tel.recoveries.store(0, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let total_locked = self.ring_l.locked_bytes()
             + self.ring_r.locked_bytes()
@@ -581,6 +622,7 @@ fn capture_worker_loop(
     let mut tone_phase_l = 0.0_f64;
     let mut tone_phase_r = 0.0_f64;
     let mut tone_alt_timer = 0.0_f64;
+    let mut pink = PinkNoiseGen::new();
 
     while !shutdown.load(Ordering::Acquire) {
         if !params.running.load(Ordering::Acquire) || params.suspended.load(Ordering::Acquire) {
@@ -610,6 +652,7 @@ fn capture_worker_loop(
                 &mut tone_phase_l,
                 &mut tone_phase_r,
                 &mut tone_alt_timer,
+                &mut pink,
             );
             tel.set_state(WorkerState::Streaming);
             *tel.active_device_name.write() = "內建左右聲道測試訊號".to_string();
@@ -753,6 +796,7 @@ fn capture_worker_loop(
                         &mut tone_phase_l,
                         &mut tone_phase_r,
                         &mut tone_alt_timer,
+                        &mut pink,
                     );
                 } else if is_silent {
                     sl[..frames].fill(0.0);
@@ -831,6 +875,42 @@ fn capture_worker_loop(
     }
 }
 
+/// Paul Kellet 3-pole zero-allocation Pink Noise generator for mono acoustic phase verification.
+struct PinkNoiseGen {
+    seed: u64,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+}
+
+impl PinkNoiseGen {
+    fn new() -> Self {
+        Self {
+            seed: 0x9E37_79B9_7F4A_7C15,
+            b0: 0.0,
+            b1: 0.0,
+            b2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn next_sample(&mut self) -> f32 {
+        // Fast xorshift64* PRNG -> [-1.0, 1.0]
+        let mut x = self.seed;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.seed = x;
+        let white = (((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / 8_388_608.0) - 1.0;
+
+        self.b0 = 0.99765 * self.b0 + white * 0.0990460;
+        self.b1 = 0.96300 * self.b1 + white * 0.2965164;
+        self.b2 = 0.57000 * self.b2 + white * 1.0526913;
+        ((self.b0 + self.b1 + self.b2 + white * 0.1848) * 0.065).clamp(-0.45, 0.45)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fill_test_tone(
     out_l: &mut [f32],
     out_r: &mut [f32],
@@ -839,7 +919,17 @@ fn fill_test_tone(
     phase_l: &mut f64,
     phase_r: &mut f64,
     alt_timer: &mut f64,
+    pink: &mut PinkNoiseGen,
 ) {
+    if mode == TestToneMode::MonoPinkNoise {
+        for i in 0..out_l.len() {
+            let s = pink.next_sample();
+            out_l[i] = s;
+            out_r[i] = s;
+        }
+        return;
+    }
+
     let inc_l = TAU * 440.0 / sr; // A4 for Left
     let inc_r = TAU * 554.37 / sr; // C#5 for Right (distinct pleasant pitch!)
     let dt = 1.0 / sr;
@@ -847,7 +937,7 @@ fn fill_test_tone(
 
     for i in 0..out_l.len() {
         let (play_l, play_r) = match mode {
-            TestToneMode::Off => (false, false),
+            TestToneMode::Off | TestToneMode::MonoPinkNoise => (false, false),
             TestToneMode::LeftOnly => (true, false),
             TestToneMode::RightOnly => (false, true),
             TestToneMode::Alternating => {
@@ -888,6 +978,7 @@ fn run_synthetic_test_tone_step(
     phase_l: &mut f64,
     phase_r: &mut f64,
     alt_timer: &mut f64,
+    pink: &mut PinkNoiseGen,
 ) {
     let sr = 48_000_u32;
     let prev = params.capture_sample_rate.swap(sr, Ordering::AcqRel);
@@ -907,6 +998,7 @@ fn run_synthetic_test_tone_step(
         phase_l,
         phase_r,
         alt_timer,
+        pink,
     );
     let _ = ring_l.push_slice(&scratch_l.as_slice()[..frames]);
     let _ = ring_r.push_slice(&scratch_r.as_slice()[..frames]);
@@ -1113,6 +1205,22 @@ fn output_worker_loop(
                 break;
             }
 
+            // Optional user-triggered stress fault injection (1 atomic Relaxed check = ~0 ns overhead when idle)
+            let fault_atomic = match side {
+                StereoSide::Left => &params.inject_fault_l,
+                StereoSide::Right => &params.inject_fault_r,
+            };
+            let mut force_starve_now = false;
+            if fault_atomic.load(Ordering::Relaxed) != 0 {
+                let code = fault_atomic.swap(0, Ordering::AcqRel);
+                if code == FAULT_FORCE_STARVE {
+                    force_starve_now = true;
+                } else if (1..=500).contains(&code) {
+                    // Simulates a single-thread kernel/anti-cheat DPC stall (e.g., Apex/EAC +10 ms)
+                    thread::sleep(Duration::from_millis(code as u64));
+                }
+            }
+
             let now = qpc_now_seconds();
             let dt = (now - last_tick).clamp(0.0005, 0.1);
             last_tick = now;
@@ -1273,6 +1381,10 @@ fn output_worker_loop(
             };
 
             // Pull resampled samples via 32-tap Kaiser ASRC (pop only what we need per chunk)
+            if force_starve_now {
+                ring.clear_consumer();
+                stage_pos = stage_len;
+            }
             let out_slice = &mut stage_out.as_mut_slice()[..frames_to_write];
             let pop_limit = ((expected_in.ceil() as usize) + 64).min(stage_in.len());
 
@@ -1617,17 +1729,51 @@ mod tests {
         let mut l = vec![0.0_f32; 480];
         let mut r = vec![0.0_f32; 480];
         let (mut pl, mut pr, mut t) = (0.0, 0.0, 0.0);
+        let mut pink = PinkNoiseGen::new();
 
-        fill_test_tone(&mut l, &mut r, 48_000.0, TestToneMode::LeftOnly, &mut pl, &mut pr, &mut t);
+        fill_test_tone(
+            &mut l,
+            &mut r,
+            48_000.0,
+            TestToneMode::LeftOnly,
+            &mut pl,
+            &mut pr,
+            &mut t,
+            &mut pink,
+        );
         let peak_l = l.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         let peak_r = r.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(peak_l > 0.15, "Left test tone should be audible");
         assert_eq!(peak_r, 0.0, "Right must be strictly silent during LeftOnly tone");
 
-        fill_test_tone(&mut l, &mut r, 48_000.0, TestToneMode::RightOnly, &mut pl, &mut pr, &mut t);
+        fill_test_tone(
+            &mut l,
+            &mut r,
+            48_000.0,
+            TestToneMode::RightOnly,
+            &mut pl,
+            &mut pr,
+            &mut t,
+            &mut pink,
+        );
         let peak_l2 = l.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         let peak_r2 = r.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert_eq!(peak_l2, 0.0, "Left must be strictly silent during RightOnly tone");
         assert!(peak_r2 > 0.15, "Right test tone should be audible");
+
+        // Mono pink noise phase mirror must produce bit-identical non-zero samples on both L and R
+        fill_test_tone(
+            &mut l,
+            &mut r,
+            48_000.0,
+            TestToneMode::MonoPinkNoise,
+            &mut pl,
+            &mut pr,
+            &mut t,
+            &mut pink,
+        );
+        assert_eq!(l, r, "MonoPinkNoise must be bit-identical across Left and Right");
+        let peak_pink = l.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(peak_pink > 0.05 && peak_pink <= 0.45, "Pink noise peak out of range: {peak_pink}");
     }
 }

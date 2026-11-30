@@ -1,3 +1,4 @@
+use crate::audio::dsp::StereoSide;
 use crate::audio::engine::{ChannelSnapshot, StereoEngine, TestToneMode, WorkerState};
 use crate::audio::wasapi::{
     get_endpoint_volume, list_active_devices, set_endpoint_volume, AudioDeviceInfo, DeviceFlow,
@@ -36,6 +37,7 @@ pub struct TrueStereoApp {
     left_hw_vol: Option<(f32, bool)>,
     right_hw_vol: Option<(f32, bool)>,
     link_hw_volume: bool,
+    stress_target_side: StereoSide,
 
     status_toast: Option<(String, Instant)>,
     allow_quit: Arc<AtomicBool>,
@@ -99,6 +101,7 @@ impl TrueStereoApp {
             left_hw_vol,
             right_hw_vol,
             link_hw_volume: true,
+            stress_target_side: StereoSide::Right,
             status_toast: None,
             allow_quit,
             hwnd_raw,
@@ -604,24 +607,6 @@ impl eframe::App for TrueStereoApp {
                                 config_changed = true;
                             }
                         });
-
-                        ui.add_space(6.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("左右聲道測試音:").color(COLOR_MUTED));
-                            let mut tone = self.engine.test_tone();
-                            let prev = tone;
-                            ui.selectable_value(&mut tone, TestToneMode::Off, "關閉");
-                            ui.selectable_value(&mut tone, TestToneMode::LeftOnly, "只播左耳 (440Hz)");
-                            ui.selectable_value(&mut tone, TestToneMode::RightOnly, "只播右耳 (554Hz)");
-                            ui.selectable_value(&mut tone, TestToneMode::Alternating, "左右輪流校驗");
-                            if tone != prev {
-                                self.engine.set_test_tone(tone);
-                                if tone != TestToneMode::Off && !self.engine.is_running() {
-                                    self.engine.set_running(true);
-                                }
-                            }
-                        });
                     });
 
                     ui.add_space(10.0);
@@ -809,6 +794,119 @@ impl eframe::App for TrueStereoApp {
                                     }
                                 });
                             });
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    // ===== 5. Dedicated Test & Stress-Testing Panel =====
+                    card_frame().show(ui, |ui| {
+                        egui::CollapsingHeader::new(
+                            RichText::new("測試功能面板（聲道校驗 / 相位照妖鏡 / 模擬單邊卡頓與欠載壓測）")
+                                .strong()
+                                .color(COLOR_LEFT),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("內建測試訊號:").color(COLOR_MUTED));
+                                let mut tone = self.engine.test_tone();
+                                let prev = tone;
+                                ui.selectable_value(&mut tone, TestToneMode::Off, "關閉");
+                                ui.selectable_value(&mut tone, TestToneMode::LeftOnly, "左耳 (440Hz)");
+                                ui.selectable_value(&mut tone, TestToneMode::RightOnly, "右耳 (554Hz)");
+                                ui.selectable_value(&mut tone, TestToneMode::Alternating, "左右輪流");
+                                ui.selectable_value(
+                                    &mut tone,
+                                    TestToneMode::MonoPinkNoise,
+                                    "單聲道粉紅噪音 (相位照妖鏡)",
+                                );
+                                if tone != prev {
+                                    self.engine.set_test_tone(tone);
+                                    if tone != TestToneMode::Off && !self.engine.is_running() {
+                                        self.engine.set_running(true);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("單邊壓測目標:").color(COLOR_MUTED));
+                                ui.selectable_value(
+                                    &mut self.stress_target_side,
+                                    StereoSide::Right,
+                                    "右聲道 (R)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.stress_target_side,
+                                    StereoSide::Left,
+                                    "左聲道 (L)",
+                                );
+                            });
+
+                            ui.add_space(6.0);
+
+                            let side_label = match self.stress_target_side {
+                                StereoSide::Left => "左聲道",
+                                StereoSide::Right => "右聲道",
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button("模擬單邊卡頓 (+10 ms)")
+                                    .on_hover_text(
+                                        "對單邊輸出執行緒注入一次 10 ms 排程卡頓（模擬 Apex / Easy Anti-Cheat 核心抖動），觀察 L/R 相位差自動拉回速度。",
+                                    )
+                                    .clicked()
+                                {
+                                    self.engine.inject_channel_stall(self.stress_target_side, 10);
+                                    self.set_toast(format!(
+                                        "已對{side_label}注入 +10 ms 卡頓，請觀察頂部 L/R 相位差自動收斂"
+                                    ));
+                                }
+
+                                if ui
+                                    .button("模擬重度卡頓 (+25 ms)")
+                                    .on_hover_text(
+                                        "對單邊注入一次 25 ms 重度核心卡頓，測試極端遊戲載入或驅動卡死時的恢復表現。",
+                                    )
+                                    .clicked()
+                                {
+                                    self.engine.inject_channel_stall(self.stress_target_side, 25);
+                                    self.set_toast(format!(
+                                        "已對{side_label}注入 +25 ms 重度卡頓，請觀察自動同步恢復"
+                                    ));
+                                }
+
+                                if ui
+                                    .button("強制觸發單邊欠載 (Starve)")
+                                    .on_hover_text(
+                                        "立即掏空單邊 Ring Buffer 觸發真實欠載，驗證零爆音淡入與 70% 安全水位重鎖。",
+                                    )
+                                    .clicked()
+                                {
+                                    self.engine.inject_channel_starve(self.stress_target_side);
+                                    self.set_toast(format!(
+                                        "已對{side_label}強制觸發單邊欠載，驗證無爆音重鎖與相位對齊"
+                                    ));
+                                }
+
+                                if ui.button("欠載／自癒計數歸零").clicked() {
+                                    self.engine.reset_counters();
+                                    self.set_toast("已將左右欠載與自癒計數歸零");
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("小提示：播放音樂或開啟上方「單聲道粉紅噪音」後按下模擬按鈕，觀察頂部 L/R 相位差數值與中央人聲／噪音結像是否迅速無爆音歸位。")
+                                    .size(11.5)
+                                    .color(COLOR_MUTED),
+                            );
                         });
                     });
 
