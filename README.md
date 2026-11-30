@@ -7,6 +7,7 @@
 **把兩台獨立喇叭，合體成一組「天生就是雙聲道」的 Windows 立體聲系統。**
 
 [![Windows CI](https://github.com/AyoGG123/True-Stereo/actions/workflows/ci.yml/badge.svg)](https://github.com/AyoGG123/True-Stereo/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/AyoGG123/True-Stereo?label=Download&color=38BDF8)](https://github.com/AyoGG123/True-Stereo/releases/latest)
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
 [![Tests](https://img.shields.io/badge/Unit%20Tests-22%20Passed-22C55E)](#給開發者自己編譯與跑測試)
@@ -107,7 +108,10 @@ stateDiagram-v2
 
 ---
 
-## 3 分鐘上手教學
+## 3 分鐘上手教學（免編譯、開箱即用）
+
+### 步驟 0：直接下載執行檔
+不需要自己裝 Rust 或編譯！直接前往 [**GitHub Releases 頁面**](https://github.com/AyoGG123/True-Stereo/releases/latest) 下載單一檔案 **`true-stereo.exe`**（約 5 MB），雙擊就能直接跑。
 
 ### 事前準備
 - **系統**：Windows 10 / Windows 11 (64-bit)

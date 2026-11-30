@@ -1,0 +1,84 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run all unit tests
+        run: cargo test --verbose
+
+      - name: Build optimized Windows x64 executable (with embedded icon)
+        run: cargo build --release --verbose
+
+      - name: Package portable ZIP and SHA256 checksums
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          New-Item -ItemType Directory -Force -Path dist/bundle | Out-Null
+          Copy-Item target/release/true-stereo.exe dist/true-stereo.exe
+          Copy-Item target/release/true-stereo.exe dist/bundle/true-stereo.exe
+          Copy-Item README.md dist/bundle/README.md
+          Copy-Item LICENSE dist/bundle/LICENSE
+
+          $zipName = "True-Stereo-$tag-windows-x64.zip"
+          Compress-Archive -Path dist/bundle/* -DestinationPath "dist/$zipName" -Force
+
+          $hashExe = (Get-FileHash dist/true-stereo.exe -Algorithm SHA256).Hash.ToLower()
+          $hashZip = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hashExe  true-stereo.exe"
+            "$hashZip  $zipName"
+          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding UTF8
+
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "True Stereo ${{ env.RELEASE_TAG }} (Windows x64)"
+          draft: false
+          prerelease: false
+          body: |
+            ## True Stereo ${{ env.RELEASE_TAG }} — 開箱即用版 (Windows 10 / 11 x64)
+
+            免安裝、免編譯，下載 **`true-stereo.exe`** 直接雙擊即可啟動！
+
+            ### 核心亮點
+            - **全域絕對時鐘端到端相位鎖定 (Wall-Clock Acoustic Phase Lock)**：抵銷雙獨立裝置晶振漂移、喚醒時差與 WASAPI 緩衝差，長時間聆聽三頻依然飽滿立體。
+            - **零沙沙聲抗記憶體吃緊架構**：無 GC Rust 即時核心 + `VirtualLock` 實體 RAM 鎖定 + `MMCSS Pro Audio` + `HIGH_PRIORITY_CLASS`。
+            - **32-tap Kaiser 發燒級動態 ASRC**：阻帶衰減 > 95 dB，對應 24-bit Hi-Res 音訊播放。
+            - **免手動 Refresh 全自動自癒**：左右獨立容錯狀態機，單邊拔插或休眠喚醒皆自動平滑恢復。
+            - **直覺控制介面**：內建左右硬體音量滑桿（支援連動／獨立微調）、內建左右聲道測試音、系統匣背景常駐與專屬高解析度圖示。
+
+            ### 快速使用
+            1. 確認 Windows 音效已將虛擬音訊端點（例如 `VB-Cable Input` 或 `Voicemeeter Input`）設為預設播放裝置（不需開啟 Voicemeeter 主程式）。
+            2. 下載下方 **`true-stereo.exe`** 雙擊執行，選擇 `LEFT` 與 `RIGHT` 實體喇叭即可開始享受原生級立體聲！
+          files: |
+            dist/true-stereo.exe
+            dist/${{ env.ZIP_NAME }}
+            dist/SHA256SUMS.txt
