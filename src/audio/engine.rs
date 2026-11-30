@@ -15,7 +15,7 @@ use crate::audio::wasapi::{
 use crate::config::{AppConfig, CaptureMode, ChannelMapMode, DeviceBinding, LatencyProfile};
 use parking_lot::RwLock;
 use std::f64::consts::TAU;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -125,9 +125,16 @@ pub struct LiveParams {
     pub capture_sample_rate: AtomicU32,
     pub capture_period_ms: AtomicF32,
     pub capture_format_epoch: AtomicU64,
-    /// Smoothed wall-clock origin (`qpc_sec - total_written / sr`) per ring for exact L/R phase lock.
-    pub capture_origin_l: AtomicF64,
-    pub capture_origin_r: AtomicF64,
+    /// Single unified wall-clock origin (`qpc_sec - master_samples / sr`) shared bit-identically by L & R.
+    pub capture_origin: AtomicF64,
+    /// Monotonic master sample counter pushed by capture (shared across L & R).
+    pub capture_master_samples: AtomicU64,
+    /// Exact per-ring sample-index offset (`master_samples - ring.total_written()`) to survive single-side disconnects.
+    pub ring_offset_l: AtomicI64,
+    pub ring_offset_r: AtomicI64,
+    /// Each output worker's requested safe target total latency (ms); both sides lock to `max(L, R)` with zero split.
+    pub left_req_target_ms: AtomicF64,
+    pub right_req_target_ms: AtomicF64,
 
     pub bindings: RwLock<EngineBindings>,
 }
@@ -168,8 +175,12 @@ impl LiveParams {
             capture_sample_rate: AtomicU32::new(48_000),
             capture_period_ms: AtomicF32::new(10.0),
             capture_format_epoch: AtomicU64::new(0),
-            capture_origin_l: AtomicF64::new(0.0),
-            capture_origin_r: AtomicF64::new(0.0),
+            capture_origin: AtomicF64::new(0.0),
+            capture_master_samples: AtomicU64::new(0),
+            ring_offset_l: AtomicI64::new(0),
+            ring_offset_r: AtomicI64::new(0),
+            left_req_target_ms: AtomicF64::new(0.0),
+            right_req_target_ms: AtomicF64::new(0.0),
             bindings: RwLock::new(EngineBindings {
                 input_device: cfg.input_device.clone(),
                 capture_mode: cfg.capture_mode,
@@ -768,8 +779,19 @@ fn capture_worker_loop(
                 let _ = ring_l.push_slice(&sl[..frames]);
                 let _ = ring_r.push_slice(&sr_buf[..frames]);
                 let cap_now = qpc_now_seconds();
-                update_capture_origin(&params.capture_origin_l, ring_l.total_written(), sr, cap_now);
-                update_capture_origin(&params.capture_origin_r, ring_r.total_written(), sr, cap_now);
+                let master_n = params
+                    .capture_master_samples
+                    .fetch_add(frames as u64, Ordering::AcqRel)
+                    + (frames as u64);
+                params.ring_offset_l.store(
+                    (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
+                    Ordering::Release,
+                );
+                params.ring_offset_r.store(
+                    (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
+                    Ordering::Release,
+                );
+                update_capture_origin(&params.capture_origin, master_n, sr, cap_now);
 
                 // Track observed capture packet burst duration so output buffers stay mathematically underrun-free
                 if frames > 0 {
@@ -889,18 +911,31 @@ fn run_synthetic_test_tone_step(
     let _ = ring_l.push_slice(&scratch_l.as_slice()[..frames]);
     let _ = ring_r.push_slice(&scratch_r.as_slice()[..frames]);
     let cap_now = qpc_now_seconds();
-    update_capture_origin(&params.capture_origin_l, ring_l.total_written(), sr, cap_now);
-    update_capture_origin(&params.capture_origin_r, ring_r.total_written(), sr, cap_now);
+    let master_n = params
+        .capture_master_samples
+        .fetch_add(frames as u64, Ordering::AcqRel)
+        + (frames as u64);
+    params.ring_offset_l.store(
+        (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
+        Ordering::Release,
+    );
+    params.ring_offset_r.store(
+        (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
+        Ordering::Release,
+    );
+    update_capture_origin(&params.capture_origin, master_n, sr, cap_now);
     thread::sleep(Duration::from_millis(5));
 }
 
-fn update_capture_origin(origin_atomic: &AtomicF64, total_written: usize, sr: u32, now_qpc: f64) {
-    let inst = now_qpc - (total_written as f64) / (sr.max(1) as f64);
+fn update_capture_origin(origin_atomic: &AtomicF64, master_samples: u64, sr: u32, now_qpc: f64) {
+    let inst = now_qpc - (master_samples as f64) / (sr.max(1) as f64);
     let prev = origin_atomic.load();
-    if prev == 0.0 || (inst - prev).abs() > 0.008 {
+    // Only snap on real discontinuities (startup, resume from sleep, >40 ms stall).
+    // Routine 5-15 ms Windows / game launch scheduling jitter is smoothly filtered!
+    if prev == 0.0 || (inst - prev).abs() > 0.040 {
         origin_atomic.store(inst);
     } else {
-        origin_atomic.store(prev + 0.05 * (inst - prev));
+        origin_atomic.store(prev + 0.03 * (inst - prev));
     }
 }
 
@@ -992,7 +1027,7 @@ fn output_worker_loop(
         let initial_profile = params.get_latency_profile();
 
         let cap_period_ms = params.capture_period_ms.load() as f64;
-        let target_ms = compute_target_ms(
+        let my_target_ms = compute_target_ms(
             initial_profile,
             is_wireless,
             cap_period_ms,
@@ -1000,12 +1035,13 @@ fn output_worker_loop(
             stream.buffer_frames,
             out_sr,
         );
-        let target_in_frames = (in_sr as f64) * target_ms * 0.001;
+        let shared_target_ms = publish_and_sync_target_ms(&params, side, my_target_ms);
+        let target_in_frames = (in_sr as f64) * shared_target_ms * 0.001;
 
         tel.sample_rate.store(out_sr, Ordering::Relaxed);
         tel.low_latency_mode
             .store(stream.low_latency_active, Ordering::Relaxed);
-        tel.target_ms.store(target_ms);
+        tel.target_ms.store(shared_target_ms);
 
         // Allocate pinned DSP state ONCE before starting WASAPI stream
         let mut asrc = DynamicAsrc::new(in_sr, out_sr);
@@ -1081,10 +1117,10 @@ fn output_worker_loop(
             let dt = (now - last_tick).clamp(0.0005, 0.1);
             last_tick = now;
 
-            // Live latency profile or measured capture-period update without restarting stream!
+            // Unified master target latency across BOTH L & R (quantized to 0.5 ms, zero deadband split!)
             let cur_profile = params.get_latency_profile();
             let cur_cap_ms = params.capture_period_ms.load() as f64;
-            let desired_target_ms = compute_target_ms(
+            let my_target_ms = compute_target_ms(
                 cur_profile,
                 is_wireless,
                 cur_cap_ms,
@@ -1092,12 +1128,14 @@ fn output_worker_loop(
                 stream.buffer_frames,
                 out_sr,
             );
-            if cur_profile != active_profile || (desired_target_ms - tel.target_ms.load()).abs() > 1.5
+            let shared_target_ms = publish_and_sync_target_ms(&params, side, my_target_ms);
+            if cur_profile != active_profile
+                || (shared_target_ms - tel.target_ms.load()).abs() > 0.01
             {
                 active_profile = cur_profile;
-                let new_target_frames = (in_sr as f64) * desired_target_ms * 0.001;
-                clock_ctrl.reset(new_target_frames);
-                tel.target_ms.store(desired_target_ms);
+                let new_target_frames = (in_sr as f64) * shared_target_ms * 0.001;
+                clock_ctrl.set_target_frames(new_target_frames);
+                tel.target_ms.store(shared_target_ms);
             }
 
             let padding = match unsafe { stream.client.GetCurrentPadding() } {
@@ -1122,42 +1160,54 @@ fn output_worker_loop(
             let target_frames = clock_ctrl.target_frames();
             let expected_in = (frames_to_write as f64) * asrc.current_ratio();
             let avail_ring = ring.available_read();
-            let cap_origin = match side {
-                StereoSide::Left => params.capture_origin_l.load(),
-                StereoSide::Right => params.capture_origin_r.load(),
+            let cap_origin = params.capture_origin.load();
+            let ring_offset = match side {
+                StereoSide::Left => params.ring_offset_l.load(Ordering::Acquire),
+                StereoSide::Right => params.ring_offset_r.load(Ordering::Acquire),
             };
 
             // Exact wall-clock play timestamp of the first sample we are about to write to WASAPI
             let t_play_first = now + (padding as f64) / (out_sr as f64);
 
-            // Syncing phase: align directly to the exact global wall-clock acoustic timeline
-            // so Left and Right speakers ALWAYS stay phase-locked (< 0.05 ms) with zero comb filtering!
+            // Minimum safe software ring headroom before entering Streaming (prevents ping-pong re-starve)
+            let render_period_ms = (stream.period_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
+            let render_buf_ms = (stream.buffer_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
+            let fixed_overhead_ms = (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cur_cap_ms;
+            let expected_ring_ms = (shared_target_ms - fixed_overhead_ms).max(12.0);
+            let min_safe_ring = (((expected_ring_ms * 0.70) * 0.001 * (in_sr as f64)).round() as usize)
+                .max((expected_in.ceil() as usize) + 64);
+
+            // Syncing phase: align directly to the single unified wall-clock acoustic timeline
+            // AND guarantee safe ring headroom so post-underrun recovery is click-free and rock-solid!
             if !synced {
-                let raw_read_pos = (ring.total_read() as f64) - ((stage_len - stage_pos) as f64);
+                let global_read_pos =
+                    (ring.total_read() as i64).wrapping_add(ring_offset) as f64
+                        - ((stage_len - stage_pos) as f64);
                 let cur_lat_frames = if cap_origin != 0.0 {
-                    ((t_play_first - (cap_origin + raw_read_pos / (in_sr as f64))) * (in_sr as f64))
+                    ((t_play_first - (cap_origin + global_read_pos / (in_sr as f64)))
+                        * (in_sr as f64))
                         .max(0.0)
                 } else {
                     0.0
                 };
-                let min_ring_needed = (expected_in.ceil() as usize) + 64;
+
+                let desired_excess =
+                    ((cur_lat_frames - target_frames - 16.0).max(0.0).round()) as usize;
+                let ring_after_skip = avail_ring.saturating_sub(desired_excess);
 
                 if ring.is_producer_active()
                     && cap_origin != 0.0
                     && cur_lat_frames >= target_frames
-                    && avail_ring >= min_ring_needed
+                    && ring_after_skip >= min_safe_ring
                 {
-                    // Trim exact excess frames so both L & R start on the identical microsecond timeline
-                    let max_skippable = avail_ring.saturating_sub(min_ring_needed);
-                    let excess = ((cur_lat_frames - target_frames - 16.0).max(0.0).round() as usize)
-                        .min(max_skippable);
-                    if excess > 0 {
-                        ring.skip_consumer(excess);
+                    if desired_excess > 0 {
+                        ring.skip_consumer(desired_excess);
                     }
                     stage_pos = 0;
                     stage_len = 0;
-                    asrc.reset();
-                    clock_ctrl.reset(target_frames);
+                    // Preserve learned crystal drift ratio across micro-underrun re-sync!
+                    asrc.reset_history_keep_ratio();
+                    clock_ctrl.soft_reset(target_frames);
                     // Prime 32-tap Kaiser Sinc history
                     let mut prime = [0.0_f32; 32];
                     let got = ring.pop_slice(&mut prime);
@@ -1168,7 +1218,7 @@ fn output_worker_loop(
                     synced = true;
                     tel.set_state(WorkerState::Streaming);
                 } else {
-                    // Emit clean silence while waiting for initial wall-clock lock
+                    // Emit clean silence while waiting for unified wall-clock + safe ring headroom
                     if let Err(e) = write_silent_frames(&stream, frames_to_write as u32) {
                         tel.set_error(e);
                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -1184,15 +1234,17 @@ fn output_worker_loop(
             // Overflow protection: never allow runaway latency after sleep/stall spikes
             let max_allowed = (target_frames * 3.0).max((in_sr as f64) * 0.18) as usize;
             if avail_ring > max_allowed {
-                let raw_read_pos = (ring.total_read() as f64) - ((stage_len - stage_pos) as f64);
+                let global_read_pos =
+                    (ring.total_read() as i64).wrapping_add(ring_offset) as f64
+                        - ((stage_len - stage_pos) as f64);
                 let cur_lat_frames = if cap_origin != 0.0 {
-                    ((t_play_first - (cap_origin + raw_read_pos / (in_sr as f64))) * (in_sr as f64))
+                    ((t_play_first - (cap_origin + global_read_pos / (in_sr as f64)))
+                        * (in_sr as f64))
                         .max(0.0)
                 } else {
                     avail_ring as f64
                 };
-                let min_ring_keep = (expected_in.ceil() as usize) + 64;
-                let max_skippable = avail_ring.saturating_sub(min_ring_keep);
+                let max_skippable = avail_ring.saturating_sub(min_safe_ring);
                 let drop_n = ((cur_lat_frames - target_frames).max(0.0).round() as usize)
                     .min(max_skippable);
                 if drop_n > 0 {
@@ -1200,14 +1252,16 @@ fn output_worker_loop(
                 }
                 stage_pos = 0;
                 stage_len = 0;
-                clock_ctrl.reset(target_frames);
+                asrc.reset_history_keep_ratio();
+                clock_ctrl.soft_reset(target_frames);
+                fade.snap_silent();
                 fade.trigger_fade_in();
             }
 
             // Compute true end-to-end wall-clock acoustic latency of the exact sample at ASRC head:
-            //   ExactLatency = (t_now + padding/out_sr) - (capture_origin + consumed_pos/in_sr)
+            //   ExactLatency = (t_now + padding/out_sr) - (capture_origin + global_consumed_pos/in_sr)
             // Capture sawtooth, Render sawtooth, and L/R USB callback phase offsets ALL cancel out!
-            let consumed_pos = (ring.total_read() as f64)
+            let consumed_pos = (ring.total_read() as i64).wrapping_add(ring_offset) as f64
                 - ((stage_len - stage_pos) as f64)
                 - (15.5 - asrc.phase());
             let exact_latency_frames = if cap_origin != 0.0 {
@@ -1248,9 +1302,9 @@ fn output_worker_loop(
                 if fade.state() == FadeState::Active && ring.is_producer_active() {
                     tel.underruns.fetch_add(1, Ordering::Relaxed);
                 }
-                // Never feed a starved callback into the PI integrator; cleanly re-lock wall-clock!
-                clock_ctrl.reset(target_frames);
-                fade.trigger_fade_out();
+                // Preserve learned crystal drift (`soft_reset`), re-enter Syncing cleanly.
+                // Note: `fade.snap_silent()` runs right AFTER writing this smoothly ramped buffer!
+                clock_ctrl.soft_reset(target_frames);
                 synced = false;
                 tel.set_state(WorkerState::Syncing);
             } else {
@@ -1340,15 +1394,43 @@ fn output_worker_loop(
                 break;
             }
 
+            // Now that the smoothly ramped silence tail has been submitted, lock envelope strictly at 0.0
+            // so the post-underrun fade-in starts cleanly from 0.000 with zero pop!
+            if hit_starve {
+                fade.snap_silent();
+            }
+
             // Smooth peak decay for UI meter
             let prev_peak = tel.peak_level.load();
             let decayed = (prev_peak * 0.85).max(peak);
             tel.peak_level.store(decayed);
         }
 
+        // Clear this channel's requested target latency while disconnected/recovering
+        match side {
+            StereoSide::Left => params.left_req_target_ms.store(0.0),
+            StereoSide::Right => params.right_req_target_ms.store(0.0),
+        }
+
         drop(stream);
         if params.running.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
             wait_for_retry_or_hotplug(&params, &shutdown, 220);
+        }
+    }
+}
+
+/// Publish this channel's safe target latency (quantized to 0.5 ms) and return the exact shared
+/// `max(left, right)` target so BOTH speakers always lock to the bit-identical acoustic timeline.
+fn publish_and_sync_target_ms(params: &LiveParams, side: StereoSide, my_target_ms: f64) -> f64 {
+    let quantized = (my_target_ms * 2.0).ceil() * 0.5;
+    match side {
+        StereoSide::Left => {
+            params.left_req_target_ms.store(quantized);
+            quantized.max(params.right_req_target_ms.load())
+        }
+        StereoSide::Right => {
+            params.right_req_target_ms.store(quantized);
+            quantized.max(params.left_req_target_ms.load())
         }
     }
 }
@@ -1476,6 +1558,57 @@ mod tests {
         assert!(
             (lat_l_ms - lat_r_ms).abs() < 1e-6,
             "Left ({lat_l_ms:.4} ms) and Right ({lat_r_ms:.4} ms) must lock to identical acoustic time"
+        );
+    }
+
+    #[test]
+    fn post_underrun_soft_reset_preserves_drift_and_snap_silent_zero_pop() {
+        // 1. Verify snap_silent guarantees next fade-in starts strictly at 0.0 (zero pop!)
+        let mut fade = CosineFade::new(48_000, 8.0);
+        fade.trigger_fade_in();
+        for _ in 0..500 {
+            fade.next_gain();
+        }
+        assert_eq!(fade.state(), FadeState::Active);
+        fade.snap_silent();
+        assert_eq!(fade.state(), FadeState::Silent);
+        fade.trigger_fade_in();
+        let first_sample_gain = fade.next_gain();
+        assert!(
+            first_sample_gain < 0.001,
+            "Fade-in after snap_silent must start at ~0.0, got {first_sample_gain}"
+        );
+
+        // 2. Verify soft_reset preserves learned crystal drift & pulls 3ms phase error back fast
+        let target = 1920.0; // 40 ms @ 48 kHz
+        let mut ctrl = ClockSyncController::new(target, false);
+        let dt = 0.010;
+        let true_drift = 60e-6; // +60 ppm
+        let mut fill = target;
+        for _ in 0..12_000 {
+            let adj = ctrl.update(fill, dt);
+            fill += 480.0 - 480.0 * (1.0 - true_drift) * (1.0 + adj);
+        }
+        let learned_ppm = ctrl.drift_ppm();
+        assert!((learned_ppm - 60.0).abs() < 3.0);
+
+        // Simulate a brief underrun + re-sync with a 3 ms (144-frame) initial offset
+        ctrl.soft_reset(target);
+        assert!(
+            (ctrl.drift_ppm() - learned_ppm).abs() < 5.0,
+            "soft_reset must preserve learned crystal drift (~{learned_ppm:.1} ppm), got {:.1}",
+            ctrl.drift_ppm()
+        );
+        fill = target + 144.0;
+        for _ in 0..1200 {
+            // 12 seconds with strictly inaudible (< 1 cent) pitch slew
+            let adj = ctrl.update(fill, dt);
+            fill += 480.0 - 480.0 * (1.0 - true_drift) * (1.0 + adj);
+        }
+        let residual_ms = ((fill - target).abs()) * 1000.0 / 48_000.0;
+        assert!(
+            residual_ms < 0.20,
+            "3 ms post-underrun offset should pull back to < 0.20 ms within 12s, got {residual_ms:.3} ms"
         );
     }
 

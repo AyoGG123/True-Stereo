@@ -111,6 +111,13 @@ impl DynamicAsrc {
         self.current_ratio = self.base_ratio;
     }
 
+    /// Clear filter history & fractional phase on re-sync while preserving learned clock drift ratio.
+    pub fn reset_history_keep_ratio(&mut self) {
+        self.history.fill(0.0);
+        self.hist_write = 0;
+        self.phase = 0.0;
+    }
+
     #[inline]
     pub fn set_drift_adjustment(&mut self, drift_adj: f64) {
         let clamped = drift_adj.clamp(-0.005, 0.005);
@@ -245,6 +252,20 @@ impl ClockSyncController {
         self.last_adj = 0.0;
     }
 
+    /// Re-sync reset after a brief underrun: clears transient fill smoothing while PRESERVING
+    /// the learned hardware crystal drift (`integral`) so L/R immediately track at the right clock!
+    pub fn soft_reset(&mut self, target_frames: f64) {
+        self.target_frames = target_frames.max(64.0);
+        self.smoothed_fill = self.target_frames;
+        self.initialized = false;
+        self.last_adj = self.integral;
+    }
+
+    /// Update target latency without wiping out learned crystal drift.
+    pub fn set_target_frames(&mut self, target_frames: f64) {
+        self.target_frames = target_frames.max(64.0);
+    }
+
     pub fn target_frames(&self) -> f64 {
         self.target_frames
     }
@@ -269,14 +290,25 @@ impl ClockSyncController {
             self.smoothed_fill += self.ema_alpha * (current_fill_frames - self.smoothed_fill);
         }
 
-        // Normalized buffer error: > 0 means buffer filling up -> consume input slightly faster
+        // Normalized buffer error: > 0 means this speaker is lagging behind target -> consume slightly faster
         let err = (self.smoothed_fill - self.target_frames) / self.target_frames;
 
-        // Deadband isn't needed with smooth EMA; clamp integral for anti-windup
-        let max_int = self.max_adj * 0.8;
-        self.integral = (self.integral + self.ki * err * dt).clamp(-max_int, max_int);
+        // Nonlinear proportional boost when phase offset > 0.5% (~0.2 ms) gives a crisp ~3s
+        // critically-damped pull-in (< 2 cents pitch slew, inaudible), then ultra-gentle lock!
+        let eff_kp = if err.abs() > 0.005 {
+            self.kp * 5.0
+        } else {
+            self.kp
+        };
 
-        let adj = (self.kp * err + self.integral).clamp(-self.max_adj, self.max_adj);
+        // Conditional integration: during large transient offsets (> 1.5% ~ 0.6 ms), freeze the
+        // learned crystal-drift integral so fast proportional pull-in converges with ZERO overshoot!
+        if err.abs() <= 0.015 {
+            let max_int = self.max_adj * 0.8;
+            self.integral = (self.integral + self.ki * err * dt).clamp(-max_int, max_int);
+        }
+
+        let adj = (eff_kp * err + self.integral).clamp(-self.max_adj, self.max_adj);
         self.last_adj = adj;
         adj
     }

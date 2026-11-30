@@ -245,6 +245,21 @@ impl eframe::App for TrueStereoApp {
                             if snap.left.mmcss_active || snap.right.mmcss_active {
                                 badge(ui, "Pro Audio 即時排程".into(), COLOR_LEFT);
                             }
+                            if snap.left.state == WorkerState::Streaming
+                                && snap.right.state == WorkerState::Streaming
+                            {
+                                let delta_ms = (snap.left.buffer_ms - snap.right.buffer_ms).abs();
+                                let phase_color = if delta_ms < 0.25 {
+                                    COLOR_RIGHT
+                                } else {
+                                    COLOR_WARN
+                                };
+                                badge(
+                                    ui,
+                                    format!("L/R 相位差 {:.2} ms", delta_ms),
+                                    phase_color,
+                                );
+                            }
                         });
                         ui.label(
                             RichText::new("雙音訊設備原生級立體聲聚合引擎 • 動態 ASRC 時鐘鎖定 • 免手動 Refresh")

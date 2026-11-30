@@ -10,7 +10,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/AyoGG123/True-Stereo?label=Download&color=38BDF8)](https://github.com/AyoGG123/True-Stereo/releases/latest)
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-22%20Passed-22C55E)](#給開發者自己編譯與跑測試)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-23%20Passed-22C55E)](#給開發者自己編譯與跑測試)
 [![Co-Authored](https://img.shields.io/badge/Co--authored%20with-Gemini%204%20Neon-8B5CF6)](https://github.com/AyoGG123/True-Stereo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg)](LICENSE)
 
@@ -137,7 +137,7 @@ stateDiagram-v2
 環境需求：Rust (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools。
 
 ```powershell
-# 執行全部 22 項核心單元測試（含雙執行緒百萬樣本併發壓測、ASRC 音質與絕對時鐘相位鎖定測試）
+# 執行全部 23 項核心單元測試（含雙執行緒百萬樣本併發壓測、ASRC 音質與欠載相位重鎖測試）
 cargo test
 
 # 編譯最佳化 Release 單一執行檔（輸出於 target\release\true-stereo.exe）

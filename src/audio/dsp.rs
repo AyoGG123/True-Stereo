@@ -98,6 +98,13 @@ impl CosineFade {
         self.state
     }
 
+    /// Immediately reset envelope to `Silent` (0.0) without clicking (used right after an
+    /// explicit tail ramp-down on buffer starvation so the next fade-in starts strictly at 0.0).
+    pub fn snap_silent(&mut self) {
+        self.state = FadeState::Silent;
+        self.pos = 0;
+    }
+
     #[inline]
     pub fn next_gain(&mut self) -> f32 {
         match self.state {
