@@ -10,7 +10,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/AyoGG123/True-Stereo?label=Download&color=38BDF8)](https://github.com/AyoGG123/True-Stereo/releases/latest)
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-23%20Passed-22C55E)](#給開發者自己編譯與跑測試)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-27%20Passed-22C55E)](#給開發者自己編譯與跑測試)
 [![Co-Authored](https://img.shields.io/badge/Co--authored%20with-Gemini%204%20Neon-8B5CF6)](https://github.com/AyoGG123/True-Stereo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg)](LICENSE)
 
@@ -36,8 +36,9 @@
 
 | 常見痛點 | 一般虛擬混音台 / 腳本工具 | True Stereo |
 | :--- | :--- | :--- |
-| **聽久了變平淡／左右不同步** | 過往混音軟體只各自顧自己的緩衝區，忽略兩顆獨立喇叭的硬體喚醒時差與驅動內部緩衝 → 只要錯開 1~5 ms 就會產生**聲學梳狀濾波**，聲音瞬間變小聲、三頻發虛且一直卡住 | **全域絕對時鐘端到端相位鎖定 (Wall-Clock Phase Lock)** + **32-tap Kaiser ASRC**，把擷取時間與各喇叭 WASAPI 緩衝全納入計算，左右永遠對齊同一時間軸、三頻始終飽滿立體 |
-| **打遊戲／記憶體吃緊時** | 音訊緩衝被系統塞去硬碟分頁檔（Page Fault）、GC 卡頓，或被遊戲／反作弊搶走排程 → **出現沙沙聲／掉幀音** | 啟動時用 `VirtualLock` 把音訊記憶體**鎖死在實體 RAM** + 無 GC Rust 核心 + `HIGH_PRIORITY_CLASS` + Windows `Pro Audio` 最高即時排程 |
+| **聽久了變平淡／左右不同步** | 過往混音軟體只各自顧自己的緩衝區，忽略兩顆獨立喇叭的硬體喚醒時差與驅動內部緩衝 → 只要錯開 1~5 ms 就會產生**聲學梳狀濾波**，聲音瞬間變小聲、三頻發虛且一直卡住 | **全域絕對時鐘端到端相位鎖定** + **AVX2 向量化 32-tap Kaiser ASRC** + **12 ms 等功率 Crossfade 瞬移校正**，左右永遠鎖死在同一微秒軸、大卡頓後 0.02 秒內無爆音歸位 |
+| **延遲與遊戲體驗** | Shared Mode 混音器強迫鎖在 20~40+ ms 緩衝 | 支援 **WASAPI Exclusive 獨佔超低延遲模式 (3 ms 硬體週期)**，雙 USB 端到端延遲直接腰斬至 **`~20~24 ms`**（失敗自動回退共享模式） |
+| **打遊戲／記憶體吃緊時** | 音訊緩衝被系統塞去硬碟分頁檔（Page Fault）、GC 卡頓，或背景 UI 偷吃 GPU → **沙沙聲／掉幀音** | `VirtualLock` **實體記憶體鎖定** + 無 GC Rust 核心 + `HIGH_PRIORITY_CLASS` + Windows `Pro Audio` 排程 + **系統匣 0% GPU 真休眠** |
 | **拔插線／電腦休眠喚醒** | 音訊管線直接卡死，必須打開介面手動按 Refresh | **左右獨立自癒狀態機**：拔掉右邊時左邊照播不誤，線插回去自動對齊全域時鐘並平滑淡入接回 |
 | **裝置通用性** | 常挑介面或把藍牙誤切成超爛的免持通話音質 | **只要是 Windows 認得的音訊裝置都能組隊**（USB / 3.5mm / HDMI / 藍牙），自動過濾藍牙免持端點；進階面板另附 `0.1 ms` 手動延遲微調 |
 
@@ -137,7 +138,7 @@ stateDiagram-v2
 環境需求：Rust (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools。
 
 ```powershell
-# 執行全部 23 項核心單元測試（含雙執行緒百萬樣本併發壓測、ASRC 音質與欠載相位重鎖測試）
+# 執行全部 27 項核心單元測試（含 AVX2 鏡像 ASRC、12 ms Crossfade、Exclusive 格式與雙執行緒百萬樣本壓測）
 cargo test
 
 # 編譯最佳化 Release 單一執行檔（輸出於 target\release\true-stereo.exe）

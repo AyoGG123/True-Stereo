@@ -17,7 +17,8 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--probe-engine") {
-        run_live_engine_probe();
+        let exclusive = args.iter().any(|a| a == "--exclusive");
+        run_live_engine_probe(exclusive);
         return Ok(());
     }
 
@@ -79,7 +80,7 @@ fn print_devices_cli() {
     }
 }
 
-fn run_live_engine_probe() {
+fn run_live_engine_probe(exclusive: bool) {
     use crate::audio::engine::StereoEngine;
     use crate::audio::wasapi::{list_active_devices, DeviceFlow, TransportKind};
     use crate::config::{AppConfig, CaptureMode};
@@ -89,6 +90,7 @@ fn run_live_engine_probe() {
     let captures = list_active_devices(DeviceFlow::Capture, true).unwrap_or_default();
 
     let mut cfg = AppConfig::default();
+    cfg.exclusive_mode = exclusive;
     if let Some(vc) = captures.iter().find(|d| d.transport == TransportKind::Virtual) {
         cfg.capture_mode = CaptureMode::DirectCapture;
         cfg.input_device = vc.to_binding();
@@ -134,13 +136,17 @@ fn run_live_engine_probe() {
     }
     let snap = engine.snapshot();
     println!(
-        "\nFinal: Memory Locked={} ({} KB) | L_low_lat={} L_sr={} | R_low_lat={} R_sr={} | cap_err='{}' L_err='{}' R_err='{}'",
+        "\nFinal: Memory Locked={} ({} KB) | L_excl={} L_low_lat={} L_sr={} snaps={} | R_excl={} R_low_lat={} R_sr={} snaps={} | cap_err='{}' L_err='{}' R_err='{}'",
         snap.all_memory_locked,
         snap.total_locked_bytes / 1024,
+        snap.left.exclusive_mode,
         snap.left.low_latency_mode,
         snap.left.sample_rate,
+        snap.left.phase_snaps,
+        snap.right.exclusive_mode,
         snap.right.low_latency_mode,
         snap.right.sample_rate,
+        snap.right.phase_snaps,
         snap.capture_error,
         snap.left.last_error,
         snap.right.last_error

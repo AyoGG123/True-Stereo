@@ -1,8 +1,7 @@
 use crate::audio::dsp::StereoSide;
 use crate::audio::engine::{ChannelSnapshot, StereoEngine, TestToneMode, WorkerState};
 use crate::audio::wasapi::{
-    get_endpoint_volume, list_active_devices, set_endpoint_volume, AudioDeviceInfo, DeviceFlow,
-    TransportKind,
+    list_active_devices, AudioDeviceInfo, CachedVolumeEndpoint, DeviceFlow, TransportKind,
 };
 use crate::config::{
     set_windows_autostart, AppConfig, CaptureMode, ChannelMapMode, DeviceBinding, LatencyProfile,
@@ -14,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
 
 const COLOR_BG_CARD: Color32 = Color32::from_rgb(24, 29, 39);
 const COLOR_BORDER: Color32 = Color32::from_rgb(48, 58, 76);
@@ -34,6 +33,8 @@ pub struct TrueStereoApp {
     capture_devices: Vec<AudioDeviceInfo>,
     last_dev_version: u64,
     last_vol_poll: Instant,
+    left_vol_cache: CachedVolumeEndpoint,
+    right_vol_cache: CachedVolumeEndpoint,
     left_hw_vol: Option<(f32, bool)>,
     right_hw_vol: Option<(f32, bool)>,
     link_hw_volume: bool,
@@ -86,8 +87,10 @@ impl TrueStereoApp {
             }
         };
 
-        let left_hw_vol = get_endpoint_volume(&config.left_device.endpoint_id);
-        let right_hw_vol = get_endpoint_volume(&config.right_device.endpoint_id);
+        let mut left_vol_cache = CachedVolumeEndpoint::new();
+        let mut right_vol_cache = CachedVolumeEndpoint::new();
+        let left_hw_vol = left_vol_cache.get(&config.left_device.endpoint_id);
+        let right_hw_vol = right_vol_cache.get(&config.right_device.endpoint_id);
 
         Self {
             start_hidden_pending: start_minimized_arg || config.start_minimized,
@@ -98,6 +101,8 @@ impl TrueStereoApp {
             capture_devices,
             last_dev_version: 0,
             last_vol_poll: Instant::now(),
+            left_vol_cache,
+            right_vol_cache,
             left_hw_vol,
             right_hw_vol,
             link_hw_volume: true,
@@ -173,6 +178,13 @@ impl TrueStereoApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
     }
+
+    fn is_window_visible(&self) -> bool {
+        if self.hwnd_raw == 0 {
+            return true;
+        }
+        unsafe { IsWindowVisible(HWND(self.hwnd_raw as *mut _)).as_bool() }
+    }
 }
 
 impl eframe::App for TrueStereoApp {
@@ -195,22 +207,30 @@ impl eframe::App for TrueStereoApp {
             return;
         }
 
+        // True 0%-GPU / 0%-UI-CPU sleep while minimized to the Windows system tray!
+        // Tray callbacks explicitly call `restore_win32_window` + `request_repaint()` to wake us instantly.
+        if !self.is_window_visible() {
+            return;
+        }
+
         let snap = self.engine.snapshot();
 
         // Auto-refresh UI device list whenever Windows fires a hot-plug event (zero manual refresh!)
         if snap.device_list_version != self.last_dev_version {
             self.last_dev_version = snap.device_list_version;
             self.refresh_devices();
+            self.left_vol_cache.invalidate();
+            self.right_vol_cache.invalidate();
         }
 
-        // Periodically poll hardware endpoint volume (1 Hz, non-RT UI thread)
+        // Periodically poll hardware endpoint volume via cached COM handles (zero CoCreateInstance churn!)
         if self.last_vol_poll.elapsed() >= Duration::from_secs(1) {
             self.last_vol_poll = Instant::now();
-            self.left_hw_vol = get_endpoint_volume(&self.config.left_device.endpoint_id);
-            self.right_hw_vol = get_endpoint_volume(&self.config.right_device.endpoint_id);
+            self.left_hw_vol = self.left_vol_cache.get(&self.config.left_device.endpoint_id);
+            self.right_hw_vol = self.right_vol_cache.get(&self.config.right_device.endpoint_id);
         }
 
-        // Smooth 20 FPS telemetry & VU meter updates while window is visible
+        // Smooth 20 FPS telemetry & VU meter updates ONLY while window is visible
         ctx.request_repaint_after(Duration::from_millis(50));
 
         let mut config_changed = false;
@@ -448,16 +468,16 @@ impl eframe::App for TrueStereoApp {
                         }
                     });
 
-                    // Apply live hardware endpoint volume changes (with optional L/R link!)
+                    // Apply live hardware endpoint volume changes (via cached COM handles + optional L/R link!)
                     if let Some((scalar, muted)) = left_vol_req {
-                        let _ = set_endpoint_volume(
+                        let _ = self.left_vol_cache.set(
                             &self.config.left_device.endpoint_id,
                             scalar,
                             muted,
                         );
                         self.left_hw_vol = Some((scalar, muted));
                         if self.link_hw_volume {
-                            let _ = set_endpoint_volume(
+                            let _ = self.right_vol_cache.set(
                                 &self.config.right_device.endpoint_id,
                                 scalar,
                                 muted,
@@ -466,14 +486,14 @@ impl eframe::App for TrueStereoApp {
                         }
                         self.last_vol_poll = Instant::now();
                     } else if let Some((scalar, muted)) = right_vol_req {
-                        let _ = set_endpoint_volume(
+                        let _ = self.right_vol_cache.set(
                             &self.config.right_device.endpoint_id,
                             scalar,
                             muted,
                         );
                         self.right_hw_vol = Some((scalar, muted));
                         if self.link_hw_volume {
-                            let _ = set_endpoint_volume(
+                            let _ = self.left_vol_cache.set(
                                 &self.config.left_device.endpoint_id,
                                 scalar,
                                 muted,
@@ -489,7 +509,7 @@ impl eframe::App for TrueStereoApp {
                     card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("2. 雙聲道模式與快速校驗")
+                                RichText::new("2. 雙聲道模式與低延遲設定")
                                     .strong()
                                     .size(14.0)
                                     .color(Color32::WHITE),
@@ -507,12 +527,12 @@ impl eframe::App for TrueStereoApp {
                                         .or(self.right_hw_vol)
                                         .map(|(v, _)| v)
                                         .unwrap_or(0.6);
-                                    let r1 = set_endpoint_volume(
+                                    let r1 = self.left_vol_cache.set(
                                         &self.config.left_device.endpoint_id,
                                         target,
                                         false,
                                     );
-                                    let r2 = set_endpoint_volume(
+                                    let r2 = self.right_vol_cache.set(
                                         &self.config.right_device.endpoint_id,
                                         target,
                                         false,
@@ -601,6 +621,21 @@ impl eframe::App for TrueStereoApp {
                                     &mut self.config.latency_profile,
                                     LatencyProfile::Safe,
                                     "高餘裕穩定 (~20ms)",
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .checkbox(
+                                    &mut self.config.exclusive_mode,
+                                    "WASAPI 獨佔超低延遲 (Bit-Perfect)",
+                                )
+                                .on_hover_text(
+                                    "繞過 Windows 混音器直通 USB 驅動（3~5 ms 硬體週期），延遲可壓低近一半且音質無損直通；若裝置不支援則自動無縫回退至低延遲共享模式。",
                                 )
                                 .changed()
                             {
@@ -995,7 +1030,9 @@ fn render_channel_card(
             .spacing([12.0, 3.0])
             .show(ui, |ui| {
                 ui.label(RichText::new("介面 / 取樣率:").size(11.5).color(COLOR_MUTED));
-                let mode_tag = if snap.low_latency_mode {
+                let mode_tag = if snap.exclusive_mode {
+                    "獨佔超低延遲"
+                } else if snap.low_latency_mode {
                     "低延遲"
                 } else {
                     "標準共享"
@@ -1010,7 +1047,11 @@ fn render_channel_card(
                 } else {
                     "—".into()
                 };
-                ui.label(RichText::new(sr_str).size(11.5).color(Color32::WHITE));
+                ui.label(RichText::new(sr_str).size(11.5).color(if snap.exclusive_mode {
+                    accent
+                } else {
+                    Color32::WHITE
+                }));
                 ui.end_row();
 
                 ui.label(RichText::new("緩衝延遲:").size(11.5).color(COLOR_MUTED));
@@ -1032,8 +1073,8 @@ fn render_channel_card(
                 ui.label(RichText::new("穩定度:").size(11.5).color(COLOR_MUTED));
                 ui.label(
                     RichText::new(format!(
-                        "欠載 {} • 自癒 {}",
-                        snap.underruns, snap.recoveries
+                        "欠載 {} • 瞬移修正 {} • 自癒 {}",
+                        snap.underruns, snap.phase_snaps, snap.recoveries
                     ))
                     .size(11.5)
                     .color(if snap.underruns == 0 {

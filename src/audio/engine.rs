@@ -1,7 +1,7 @@
 use crate::audio::asrc::{ClockSyncController, DynamicAsrc};
 use crate::audio::dsp::{
     db_to_linear, soft_clip, write_channel_frame, CosineFade, FadeState, FractionalDelayLine,
-    SmoothGain, StereoSide,
+    PhaseCrossfader, SmoothGain, StereoSide,
 };
 use crate::audio::hotplug::{HotplugMonitor, SystemAudioEvent};
 use crate::audio::realtime::{
@@ -153,6 +153,7 @@ pub struct EngineBindings {
     pub capture_mode: CaptureMode,
     pub left_device: DeviceBinding,
     pub right_device: DeviceBinding,
+    pub exclusive_mode: bool,
 }
 
 impl LiveParams {
@@ -196,6 +197,7 @@ impl LiveParams {
                 capture_mode: cfg.capture_mode,
                 left_device: cfg.left_device.clone(),
                 right_device: cfg.right_device.clone(),
+                exclusive_mode: cfg.exclusive_mode,
             }),
         }
     }
@@ -232,11 +234,13 @@ impl LiveParams {
                 || b.capture_mode != cfg.capture_mode
                 || b.left_device != cfg.left_device
                 || b.right_device != cfg.right_device
+                || b.exclusive_mode != cfg.exclusive_mode
             {
                 b.input_device = cfg.input_device.clone();
                 b.capture_mode = cfg.capture_mode;
                 b.left_device = cfg.left_device.clone();
                 b.right_device = cfg.right_device.clone();
+                b.exclusive_mode = cfg.exclusive_mode;
                 need_rebind = true;
             }
         }
@@ -267,11 +271,13 @@ pub struct WorkerTelemetry {
     pub transport: AtomicU8,
     pub sample_rate: AtomicU32,
     pub low_latency_mode: AtomicBool,
+    pub exclusive_mode: AtomicBool,
     pub buffer_ms: AtomicF64,
     pub target_ms: AtomicF64,
     pub drift_ppm: AtomicF64,
     pub underruns: AtomicU64,
     pub recoveries: AtomicU64,
+    pub phase_snaps: AtomicU64,
     pub peak_level: AtomicF32,
     pub locked_bytes: AtomicUsize,
     pub memory_locked: AtomicBool,
@@ -287,11 +293,13 @@ impl WorkerTelemetry {
             transport: AtomicU8::new(0),
             sample_rate: AtomicU32::new(0),
             low_latency_mode: AtomicBool::new(false),
+            exclusive_mode: AtomicBool::new(false),
             buffer_ms: AtomicF64::new(0.0),
             target_ms: AtomicF64::new(0.0),
             drift_ppm: AtomicF64::new(0.0),
             underruns: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
+            phase_snaps: AtomicU64::new(0),
             peak_level: AtomicF32::new(0.0),
             locked_bytes: AtomicUsize::new(0),
             memory_locked: AtomicBool::new(false),
@@ -340,11 +348,13 @@ pub struct ChannelSnapshot {
     pub transport: TransportKind,
     pub sample_rate: u32,
     pub low_latency_mode: bool,
+    pub exclusive_mode: bool,
     pub buffer_ms: f64,
     pub target_ms: f64,
     pub drift_ppm: f64,
     pub underruns: u64,
     pub recoveries: u64,
+    pub phase_snaps: u64,
     pub peak_level: f32,
     pub mmcss_active: bool,
     pub last_error: String,
@@ -358,11 +368,13 @@ impl ChannelSnapshot {
             transport: transport_from_u8(t.transport.load(Ordering::Relaxed)),
             sample_rate: t.sample_rate.load(Ordering::Relaxed),
             low_latency_mode: t.low_latency_mode.load(Ordering::Relaxed),
+            exclusive_mode: t.exclusive_mode.load(Ordering::Relaxed),
             buffer_ms: t.buffer_ms.load(),
             target_ms: t.target_ms.load(),
             drift_ppm: t.drift_ppm.load(),
             underruns: t.underruns.load(Ordering::Relaxed),
             recoveries: t.recoveries.load(Ordering::Relaxed),
+            phase_snaps: t.phase_snaps.load(Ordering::Relaxed),
             peak_level: t.peak_level.load(),
             mmcss_active: t.mmcss_active.load(Ordering::Relaxed),
             last_error: t.last_error.read().clone(),
@@ -552,8 +564,10 @@ impl StereoEngine {
     pub fn reset_counters(&self) {
         self.left_tel.underruns.store(0, Ordering::Relaxed);
         self.left_tel.recoveries.store(0, Ordering::Relaxed);
+        self.left_tel.phase_snaps.store(0, Ordering::Relaxed);
         self.right_tel.underruns.store(0, Ordering::Relaxed);
         self.right_tel.recoveries.store(0, Ordering::Relaxed);
+        self.right_tel.phase_snaps.store(0, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
@@ -1061,12 +1075,13 @@ fn output_worker_loop(
         }
 
         let cfg_epoch = params.config_epoch.load(Ordering::Acquire);
-        let binding = {
+        let (binding, prefer_exclusive) = {
             let b = params.bindings.read();
-            match side {
+            let dev = match side {
                 StereoSide::Left => b.left_device.clone(),
                 StereoSide::Right => b.right_device.clone(),
-            }
+            };
+            (dev, b.exclusive_mode)
         };
 
         if binding.is_empty() {
@@ -1102,7 +1117,7 @@ fn output_worker_loop(
         tel.transport
             .store(transport_to_u8(info.transport), Ordering::Relaxed);
 
-        let stream = match open_render_stream(&device, info.transport) {
+        let stream = match open_render_stream(&device, info.transport, prefer_exclusive) {
             Ok(s) => s,
             Err(err) => {
                 tel.set_error(err);
@@ -1122,6 +1137,7 @@ fn output_worker_loop(
         let my_target_ms = compute_target_ms(
             initial_profile,
             is_wireless,
+            stream.exclusive_active,
             cap_period_ms,
             stream.period_frames,
             stream.buffer_frames,
@@ -1133,17 +1149,21 @@ fn output_worker_loop(
         tel.sample_rate.store(out_sr, Ordering::Relaxed);
         tel.low_latency_mode
             .store(stream.low_latency_active, Ordering::Relaxed);
+        tel.exclusive_mode
+            .store(stream.exclusive_active, Ordering::Relaxed);
         tel.target_ms.store(shared_target_ms);
 
         // Allocate pinned DSP state ONCE before starting WASAPI stream
         let mut asrc = DynamicAsrc::new(in_sr, out_sr);
         let mut clock_ctrl = ClockSyncController::new(target_in_frames, is_wireless);
         let mut delay_line = FractionalDelayLine::new(out_sr, 250.0);
+        let mut xfader = PhaseCrossfader::new(out_sr, 12.0);
         let mut fade = CosineFade::new(out_sr, 8.0);
         let mut gain_smoother = SmoothGain::new(out_sr as f64, 8.0, 1.0);
 
         let total_worker_locked = asrc.locked_bytes()
             + delay_line.locked_bytes()
+            + xfader.locked_bytes()
             + if stage_in.is_locked() {
                 stage_in.byte_len()
             } else {
@@ -1188,6 +1208,7 @@ fn output_worker_loop(
         let mut frame_scratch = [0.0_f32; 16];
         let mut stage_pos = 0usize;
         let mut stage_len = 0usize;
+        let mut large_lag_streak = 0u32;
 
         // Inner real-time render loop (ZERO heap allocations, ZERO mutexes!)
         loop {
@@ -1231,6 +1252,7 @@ fn output_worker_loop(
             let my_target_ms = compute_target_ms(
                 cur_profile,
                 is_wireless,
+                stream.exclusive_active,
                 cur_cap_ms,
                 stream.period_frames,
                 stream.buffer_frames,
@@ -1246,21 +1268,28 @@ fn output_worker_loop(
                 tel.target_ms.store(shared_target_ms);
             }
 
-            let padding = match unsafe { stream.client.GetCurrentPadding() } {
-                Ok(p) => p,
-                Err(e) => {
-                    log::warn!("{:?} stream invalidated ({e}); auto-recovering...", side);
-                    tel.set_error(format!("設備斷線 ({e})"));
-                    tel.recoveries.fetch_add(1, Ordering::Relaxed);
-                    tel.set_state(WorkerState::Recovering);
-                    break;
-                }
+            // Event-driven Exclusive mode double-buffers the hardware endpoint (write exact full buffer);
+            // Shared mode queries GetCurrentPadding() and fills `buffer_frames - padding`.
+            let (padding, frames_to_write) = if stream.exclusive_active {
+                let n = (stream.buffer_frames as usize).min(stage_out.len());
+                (stream.buffer_frames, n)
+            } else {
+                let p = match unsafe { stream.client.GetCurrentPadding() } {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::warn!("{:?} stream invalidated ({e}); auto-recovering...", side);
+                        tel.set_error(format!("設備斷線 ({e})"));
+                        tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                        tel.set_state(WorkerState::Recovering);
+                        break;
+                    }
+                };
+                let n = stream
+                    .buffer_frames
+                    .saturating_sub(p)
+                    .min(stage_out.len() as u32) as usize;
+                (p, n)
             };
-
-            let frames_to_write = stream
-                .buffer_frames
-                .saturating_sub(padding)
-                .min(stage_out.len() as u32) as usize;
             if frames_to_write == 0 {
                 continue;
             }
@@ -1280,9 +1309,13 @@ fn output_worker_loop(
             // Minimum safe software ring headroom before entering Streaming (prevents ping-pong re-starve)
             let render_period_ms = (stream.period_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
             let render_buf_ms = (stream.buffer_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
-            let fixed_overhead_ms = (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cur_cap_ms;
-            let expected_ring_ms = (shared_target_ms - fixed_overhead_ms).max(12.0);
-            let min_safe_ring = (((expected_ring_ms * 0.70) * 0.001 * (in_sr as f64)).round() as usize)
+            let fixed_overhead_ms = if stream.exclusive_active {
+                render_buf_ms + 0.5 * cur_cap_ms
+            } else {
+                (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cur_cap_ms
+            };
+            let expected_ring_ms = (shared_target_ms - fixed_overhead_ms).max(8.0);
+            let min_safe_ring = (((expected_ring_ms * 0.85) * 0.001 * (in_sr as f64)).round() as usize)
                 .max((expected_in.ceil() as usize) + 64);
 
             // Syncing phase: align directly to the single unified wall-clock acoustic timeline
@@ -1372,13 +1405,93 @@ fn output_worker_loop(
             let consumed_pos = (ring.total_read() as i64).wrapping_add(ring_offset) as f64
                 - ((stage_len - stage_pos) as f64)
                 - (15.5 - asrc.phase());
-            let exact_latency_frames = if cap_origin != 0.0 {
+            let mut exact_latency_frames = if cap_origin != 0.0 {
                 ((t_play_first - (cap_origin + consumed_pos / (in_sr as f64))) * (in_sr as f64))
                     .max(0.0)
             } else {
                 let avail_now = ring.available_read() + (stage_len - stage_pos);
                 ((avail_now as f64) - 0.5 * expected_in).max(0.0)
             };
+
+            // Stage-2 Instant Phase Snap (12 ms click-free Hann crossfade):
+            // If this channel was knocked > 5.5 ms behind the master timeline (e.g. +25 ms Apex/EAC
+            // freeze) for 3 consecutive callbacks, capture 12 ms of the old tail, snap read position
+            // straight to the aligned target timeline, and crossfade smoothly in 12 ms instead of
+            // waiting several seconds for ASRC drift pull-in!
+            let lag_frames = exact_latency_frames - target_frames;
+            let lag_ms = lag_frames * 1000.0 / (in_sr as f64);
+            if !force_starve_now
+                && !xfader.is_active()
+                && ring.is_producer_active()
+                && cap_origin != 0.0
+                && lag_ms > 5.5
+            {
+                large_lag_streak = large_lag_streak.saturating_add(1);
+                if large_lag_streak >= 3 {
+                    let xf_len = xfader.len();
+                    let xf_in_est = ((xf_len as f64) * asrc.current_ratio()).ceil() as usize;
+                    let avail_total_now = ring.available_read() + (stage_len - stage_pos);
+                    let desired_skip = (lag_frames - (xf_in_est as f64) - 16.0)
+                        .max(0.0)
+                        .round() as usize;
+                    if desired_skip >= 48
+                        && avail_total_now > xf_in_est + desired_skip + min_safe_ring
+                    {
+                        let pop_xf = (xf_in_est + 64).min(stage_in.len());
+                        let (got_xf, xf_starved) = asrc.process_with(xfader.tail_buf_mut(), || {
+                            if stage_pos >= stage_len {
+                                stage_pos = 0;
+                                stage_len = ring.pop_slice(&mut stage_in.as_mut_slice()[..pop_xf]);
+                                if stage_len == 0 {
+                                    return None;
+                                }
+                            }
+                            let s = stage_in.as_slice()[stage_pos];
+                            stage_pos += 1;
+                            Some(s)
+                        });
+                        if !xf_starved && got_xf == xf_len {
+                            // Advance directly to aligned target timeline (accounting for staged leftovers)
+                            let staged_rem = stage_len - stage_pos;
+                            if desired_skip <= staged_rem {
+                                stage_pos += desired_skip;
+                            } else {
+                                stage_pos = 0;
+                                stage_len = 0;
+                                let rem_skip = desired_skip - staged_rem;
+                                let max_skip = ring.available_read().saturating_sub(min_safe_ring);
+                                ring.skip_consumer(rem_skip.min(max_skip));
+                            }
+                            asrc.reset_history_keep_ratio();
+                            let mut prime = [0.0_f32; 32];
+                            let mut p_idx = 0usize;
+                            while p_idx < 32 {
+                                if stage_pos < stage_len {
+                                    prime[p_idx] = stage_in.as_slice()[stage_pos];
+                                    stage_pos += 1;
+                                    p_idx += 1;
+                                } else {
+                                    let n = ring.pop_slice(&mut prime[p_idx..]);
+                                    p_idx += n;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            for &s in &prime[..p_idx] {
+                                asrc.push_input(s);
+                            }
+                            clock_ctrl.soft_reset(target_frames);
+                            xfader.start(got_xf);
+                            tel.phase_snaps.fetch_add(1, Ordering::Relaxed);
+                            exact_latency_frames = target_frames;
+                        }
+                        large_lag_streak = 0;
+                    }
+                }
+            } else {
+                large_lag_streak = 0;
+            }
 
             // Pull resampled samples via 32-tap Kaiser ASRC (pop only what we need per chunk)
             if force_starve_now {
@@ -1480,7 +1593,8 @@ fn output_worker_loop(
             let mut peak = 0.0_f32;
 
             for (i, &raw_sample) in out_slice.iter().enumerate() {
-                let delayed = delay_line.process(raw_sample, delay_samples);
+                let blended = xfader.process(raw_sample);
+                let delayed = delay_line.process(blended, delay_samples);
                 let g = gain_smoother.next(target_gain);
                 let env = fade.next_gain();
                 let final_s = soft_clip(delayed * g * env * invert_sign);
@@ -1510,6 +1624,8 @@ fn output_worker_loop(
             // so the post-underrun fade-in starts cleanly from 0.000 with zero pop!
             if hit_starve {
                 fade.snap_silent();
+                xfader.cancel();
+                large_lag_streak = 0;
             }
 
             // Smooth peak decay for UI meter
@@ -1548,11 +1664,13 @@ fn publish_and_sync_target_ms(params: &LiveParams, side: StereoSide, my_target_m
 }
 
 /// Compute total end-to-end wall-clock acoustic latency target (ms), including:
-///   fixed pipeline overhead (avg WASAPI render padding + half capture period)
+///   fixed pipeline overhead (WASAPI render buffer padding + half capture period)
 ///   + safe ring-buffer headroom so neither channel starves even under heavy game launches.
+/// In WASAPI Exclusive mode (3-5 ms hardware period), both overhead and sawtooth floor drop sharply!
 fn compute_target_ms(
     profile: LatencyProfile,
     is_wireless: bool,
+    exclusive_active: bool,
     capture_period_ms: f64,
     render_period_frames: u32,
     render_buffer_frames: u32,
@@ -1568,14 +1686,22 @@ fn compute_target_ms(
     let render_buf_ms = (render_buffer_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
 
     // Average fixed latency already present outside the software ring buffer
-    let fixed_overhead_ms = (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cap_ms;
+    let fixed_overhead_ms = if exclusive_active {
+        render_buf_ms + 0.5 * cap_ms
+    } else {
+        (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cap_ms
+    };
 
     // Safe software ring headroom above async Producer + Consumer sawtooth
-    let sawtooth_floor = (cap_ms + render_period_ms).max(render_buf_ms);
+    let sawtooth_floor = if exclusive_active {
+        cap_ms + render_period_ms
+    } else {
+        (cap_ms + render_period_ms).max(render_buf_ms)
+    };
     let mult = match profile {
-        LatencyProfile::UltraLow => 1.10,
-        LatencyProfile::Balanced => 1.35,
-        LatencyProfile::Safe => 1.85,
+        LatencyProfile::UltraLow => 1.05,
+        LatencyProfile::Balanced => 1.25,
+        LatencyProfile::Safe => 1.75,
     };
     let ring_target_ms = base_ring.max(sawtooth_floor * mult);
 
@@ -1623,13 +1749,13 @@ mod tests {
 
     #[test]
     fn target_ms_always_exceeds_sawtooth_floor() {
-        // Beosound A1 2nd Gen USB scenario: 10 ms capture + 10 ms render period, 22 ms WASAPI buffer
+        // Beosound A1 2nd Gen USB Shared Mode: 10 ms capture + 10 ms render period, 22 ms WASAPI buffer
         for profile in [
             LatencyProfile::UltraLow,
             LatencyProfile::Balanced,
             LatencyProfile::Safe,
         ] {
-            let tgt = compute_target_ms(profile, false, 10.0, 480, 1056, 48_000);
+            let tgt = compute_target_ms(profile, false, false, 10.0, 480, 1056, 48_000);
             assert!(
                 tgt > 22.0,
                 "Profile {:?} target ({tgt:.2} ms) must exceed 22 ms render buffer / 20 ms sawtooth",
@@ -1637,15 +1763,28 @@ mod tests {
             );
         }
 
+        // WASAPI Exclusive Mode (3 ms = 144 frames hardware period) dramatically reduces end-to-end latency!
+        let shared_bal = compute_target_ms(LatencyProfile::Balanced, false, false, 10.0, 480, 1056, 48_000);
+        let excl_bal = compute_target_ms(LatencyProfile::Balanced, false, true, 10.0, 144, 144, 48_000);
+        let excl_ul = compute_target_ms(LatencyProfile::UltraLow, false, true, 10.0, 144, 144, 48_000);
+        assert!(
+            excl_bal + 15.0 < shared_bal,
+            "Exclusive Balanced ({excl_bal:.1} ms) should save >15 ms vs Shared ({shared_bal:.1} ms)"
+        );
+        assert!(
+            excl_ul < 24.0,
+            "Exclusive UltraLow on 3 ms USB should be < 24 ms total acoustic latency, got {excl_ul:.1} ms"
+        );
+
         // Ultra-low-latency 2.67 ms (128-frame) USB DAC scenario stays genuinely ultra-low
-        let pro_ul = compute_target_ms(LatencyProfile::UltraLow, false, 2.67, 128, 256, 48_000);
+        let pro_ul = compute_target_ms(LatencyProfile::UltraLow, false, false, 2.67, 128, 256, 48_000);
         assert!(
             pro_ul > 8.0 && pro_ul <= 14.0,
             "Pro USB DAC UltraLow total acoustic latency should be ~10 ms, got {pro_ul:.2} ms"
         );
 
         // Wireless/Bluetooth profile enforces higher jitter margin
-        let bt = compute_target_ms(LatencyProfile::Balanced, true, 10.0, 480, 960, 48_000);
+        let bt = compute_target_ms(LatencyProfile::Balanced, true, false, 10.0, 480, 960, 48_000);
         assert!(bt >= 50.0, "Bluetooth Balanced total acoustic target should be >= 50 ms, got {bt:.2} ms");
     }
 

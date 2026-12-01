@@ -268,6 +268,88 @@ pub fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Pre-allocated, `VirtualLock`-pinned 12 ms Hann crossfader for click-free instant phase snaps.
+///
+/// When an output channel is knocked > 5.5 ms off the master wall-clock timeline (e.g. after a
+/// 25 ms game/anti-cheat DPC freeze), we render 12 ms of the old timeline into `old_tail`, jump
+/// straight to the aligned target timeline, and smoothly crossfade `old -> new` with constant
+/// unity gain (`w_old + w_new == 1.0`) and zero boundary slope (zero clicks, zero silence gap!).
+pub struct PhaseCrossfader {
+    old_tail: PinnedF32Buffer,
+    pos: usize,
+    len: usize,
+    active: bool,
+}
+
+impl PhaseCrossfader {
+    pub fn new(sample_rate: u32, crossfade_ms: f32) -> Self {
+        let len = ((sample_rate as f32 * crossfade_ms * 0.001).round() as usize).clamp(64, 2048);
+        Self {
+            old_tail: PinnedF32Buffer::new_zeroed(len),
+            pos: 0,
+            len,
+            active: false,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn locked_bytes(&self) -> usize {
+        if self.old_tail.is_locked() {
+            self.old_tail.byte_len()
+        } else {
+            0
+        }
+    }
+
+    /// Writable slice to populate with `len()` samples from the pre-jump timeline.
+    pub fn tail_buf_mut(&mut self) -> &mut [f32] {
+        &mut self.old_tail.as_mut_slice()[..self.len]
+    }
+
+    /// Begin crossfading from `old_tail` to incoming newly-aligned samples.
+    pub fn start(&mut self, valid_len: usize) {
+        let clamped = valid_len.min(self.old_tail.len());
+        if clamped >= 16 {
+            self.len = clamped;
+            self.pos = 0;
+            self.active = true;
+        } else {
+            self.active = false;
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.pos = 0;
+    }
+
+    #[inline]
+    pub fn process(&mut self, new_sample: f32) -> f32 {
+        if !self.active {
+            return new_sample;
+        }
+        let t = (self.pos as f32) / (self.len as f32);
+        let w_new = 0.5 * (1.0 - (PI * t).cos());
+        let w_old = 1.0 - w_new;
+        let old_s = self.old_tail.as_slice()[self.pos];
+        self.pos += 1;
+        if self.pos >= self.len {
+            self.active = false;
+            self.pos = 0;
+        }
+        old_s * w_old + new_sample * w_new
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +495,48 @@ mod tests {
             prev = cur;
         }
         assert!((prev - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn crossfader_hann_unity_and_click_free_phase_snap() {
+        let mut xf = PhaseCrossfader::new(48_000, 12.0); // 576 samples
+        let n = xf.len();
+        assert_eq!(n, 576);
+
+        // 1. Constant DC unity gain (w_old + w_new == 1.00000 across all 576 samples)
+        xf.tail_buf_mut().fill(1.0);
+        xf.start(n);
+        assert!(xf.is_active());
+        for i in 0..n {
+            let y = xf.process(1.0);
+            assert!(
+                (y - 1.0).abs() < 1e-6,
+                "Expected exact DC unity gain 1.0 at sample {i}, got {y}"
+            );
+        }
+        assert!(!xf.is_active());
+        // Passthrough once finished
+        assert_eq!(xf.process(-0.42), -0.42);
+
+        // 2. Smooth 8 ms phase snap on a 440 Hz sine wave produces zero discontinuity pop
+        let freq = 440.0_f32;
+        let sr = 48_000.0_f32;
+        let jump_samples = 384.0_f32; // 8 ms jump
+        for i in 0..n {
+            xf.tail_buf_mut()[i] = (2.0 * PI * freq * (i as f32) / sr).sin() * 0.5;
+        }
+        xf.start(n);
+        let mut prev = (2.0 * PI * freq * (-1.0) / sr).sin() * 0.5;
+        let mut max_step = 0.0_f32;
+        for i in 0..n {
+            let new_s = (2.0 * PI * freq * ((i as f32) + jump_samples) / sr).sin() * 0.5;
+            let y = xf.process(new_s);
+            max_step = max_step.max((y - prev).abs());
+            prev = y;
+        }
+        assert!(
+            max_step < 0.04,
+            "12 ms Hann phase snap should be completely click-free (max delta < 0.04), got {max_step}"
+        );
     }
 }

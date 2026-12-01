@@ -10,8 +10,9 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock,
     IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEXTENSIBLE_0, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 
@@ -20,6 +21,8 @@ const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const AUDCLNT_E_DEVICE_IN_USE_HR: i32 = 0x8889000A_u32 as i32;
+const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR: i32 = 0x88890019_u32 as i32;
+const SPEAKER_STEREO_MASK: u32 = 0x3;
 
 fn format_wasapi_err(ctx: &str, err: windows::core::Error) -> String {
     if err.code().0 == AUDCLNT_E_DEVICE_IN_USE_HR {
@@ -451,6 +454,7 @@ pub struct WasapiRenderStream {
     pub buffer_frames: u32,
     pub period_frames: u32,
     pub low_latency_active: bool,
+    pub exclusive_active: bool,
 }
 
 impl Drop for WasapiRenderStream {
@@ -464,12 +468,191 @@ impl Drop for WasapiRenderStream {
     }
 }
 
-/// Open an event-driven WASAPI Render stream, preferring `IAudioClient3` minimal shared period
-/// on USB/wired devices for native-like ultra-low latency.
+/// Build standard Exclusive-mode format candidates (32-bit Float -> 32-bit PCM -> 24-in-32 PCM -> 16-bit PCM).
+fn build_exclusive_candidates(sample_rate: u32, channels: u16) -> Vec<WAVEFORMATEXTENSIBLE> {
+    let ch = channels.clamp(1, 2);
+    let mask = if ch == 2 { SPEAKER_STEREO_MASK } else { 0x4 };
+    let make_ext = |bits: u16, valid_bits: u16, sub: GUID| -> WAVEFORMATEXTENSIBLE {
+        let block_align = ch * (bits / 8);
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: ch,
+                nSamplesPerSec: sample_rate,
+                nAvgBytesPerSec: sample_rate * (block_align as u32),
+                nBlockAlign: block_align,
+                wBitsPerSample: bits,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: valid_bits,
+            },
+            dwChannelMask: mask,
+            SubFormat: sub,
+        }
+    };
+
+    vec![
+        make_ext(32, 32, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+        make_ext(32, 32, KSDATAFORMAT_SUBTYPE_PCM),
+        make_ext(32, 24, KSDATAFORMAT_SUBTYPE_PCM),
+        make_ext(16, 16, KSDATAFORMAT_SUBTYPE_PCM),
+    ]
+}
+
+/// Attempt to open a Bit-Perfect Event-Driven WASAPI Exclusive stream (typically 3-5 ms on USB audio).
+/// Handles `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` automatically per official Microsoft WASAPI spec.
+unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderStream, String> {
+    let mut client: IAudioClient = device
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("Exclusive Activate failed: {e}"))?;
+
+    let mut default_hns = 0i64;
+    let mut min_hns = 0i64;
+    client
+        .GetDevicePeriod(Some(&mut default_hns), Some(&mut min_hns))
+        .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
+
+    // Target minimum device period (clamped to >= 3 ms = 30,000 hns for stability across USB controllers)
+    let mut period_hns = min_hns.max(30_000).min(default_hns.max(30_000));
+
+    let mix_ptr = client
+        .GetMixFormat()
+        .map_err(|e| format!("Exclusive GetMixFormat failed: {e}"))?;
+    let base_sr = (*mix_ptr).nSamplesPerSec.max(44_100);
+    let base_ch = (*mix_ptr).nChannels.clamp(1, 2);
+    CoTaskMemFree(Some(mix_ptr as *const _));
+
+    // Probe supported exclusive format (preferred mix sample rate first, then 48000 Hz fallback)
+    let mut candidates = build_exclusive_candidates(base_sr, base_ch);
+    if base_sr != 48_000 {
+        candidates.extend(build_exclusive_candidates(48_000, base_ch));
+    }
+
+    let mut chosen: Option<WAVEFORMATEXTENSIBLE> = None;
+    for cand in &candidates {
+        let wf_ptr = &cand.Format as *const WAVEFORMATEX;
+        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, wf_ptr, None);
+        if hr.is_ok() {
+            chosen = Some(*cand);
+            break;
+        }
+    }
+
+    // Also try plain legacy 16-bit WAVEFORMATEX if driver rejects WAVEFORMATEXTENSIBLE
+    let legacy_16 = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: base_ch,
+        nSamplesPerSec: base_sr,
+        nAvgBytesPerSec: base_sr * (base_ch as u32) * 2,
+        nBlockAlign: base_ch * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    let use_legacy = chosen.is_none()
+        && client
+            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &legacy_16, None)
+            .is_ok();
+
+    if chosen.is_none() && !use_legacy {
+        return Err("裝置不支援標準 Exclusive 格式".to_string());
+    }
+
+    let wf_ptr: *const WAVEFORMATEX = if let Some(ref ext) = chosen {
+        &ext.Format as *const WAVEFORMATEX
+    } else {
+        &legacy_16 as *const WAVEFORMATEX
+    };
+    let format = parse_waveformat(wf_ptr)?;
+
+    let init_res = client.Initialize(
+        AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        period_hns,
+        period_hns,
+        wf_ptr,
+        None,
+    );
+
+    if let Err(e) = init_res {
+        if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR {
+            // Re-align period to exact hardware DMA granularity and re-initialize a fresh IAudioClient
+            let aligned_frames = client
+                .GetBufferSize()
+                .map_err(|e2| format!("Exclusive aligned GetBufferSize failed: {e2}"))?;
+            period_hns = ((10_000_000.0 * (aligned_frames as f64) / (format.sample_rate as f64))
+                + 0.5) as i64;
+            client = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e2| format!("Exclusive re-Activate failed: {e2}"))?;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    period_hns,
+                    period_hns,
+                    wf_ptr,
+                    None,
+                )
+                .map_err(|e2| format_wasapi_err("Exclusive aligned Initialize 失敗", e2))?;
+        } else {
+            return Err(format_wasapi_err("Exclusive Initialize 失敗", e));
+        }
+    }
+
+    let event_handle =
+        CreateEventW(None, false, false, None).map_err(|e| format!("CreateEventW failed: {e}"))?;
+    if let Err(e) = client.SetEventHandle(event_handle) {
+        let _ = CloseHandle(event_handle);
+        return Err(format!("Exclusive SetEventHandle failed: {e}"));
+    }
+
+    let buffer_frames = client
+        .GetBufferSize()
+        .map_err(|e| format!("Exclusive GetBufferSize failed: {e}"))?;
+    let render_client: IAudioRenderClient = client
+        .GetService()
+        .map_err(|e| format!("Exclusive GetService(IAudioRenderClient) failed: {e}"))?;
+    let clock: Option<IAudioClock> = client.GetService().ok();
+
+    log::info!(
+        "Opened WASAPI Exclusive render stream: {} Hz, {:?}, buffer={} frames ({:.2} ms)",
+        format.sample_rate,
+        format.sample_format,
+        buffer_frames,
+        (buffer_frames as f64) * 1000.0 / (format.sample_rate as f64)
+    );
+
+    Ok(WasapiRenderStream {
+        client,
+        render_client,
+        clock,
+        event_handle,
+        format,
+        buffer_frames,
+        period_frames: buffer_frames,
+        low_latency_active: true,
+        exclusive_active: true,
+    })
+}
+
+/// Open an event-driven WASAPI Render stream.
+/// When `prefer_exclusive` is true on a wired/USB device, tries Bit-Perfect Exclusive mode first
+/// (3-5 ms hardware period) and gracefully falls back to `IAudioClient3` Low-Latency Shared mode.
 pub fn open_render_stream(
     device: &IMMDevice,
     transport: TransportKind,
+    prefer_exclusive: bool,
 ) -> Result<WasapiRenderStream, String> {
+    if prefer_exclusive && !transport.is_wireless() {
+        match unsafe { try_open_exclusive_render(device) } {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                log::info!("Exclusive mode unavailable ({e}); falling back to low-latency shared mode");
+            }
+        }
+    }
+
     unsafe {
         let client3: Result<IAudioClient3, _> = device.Activate(CLSCTX_ALL, None);
         let client: IAudioClient = match &client3 {
@@ -595,6 +778,7 @@ pub fn open_render_stream(
             buffer_frames,
             period_frames,
             low_latency_active,
+            exclusive_active: false,
         })
     }
 }
@@ -824,6 +1008,81 @@ pub fn open_capture_stream(
     }
 }
 
+/// Cached UI-thread COM handle for reading & writing Windows hardware endpoint volumes
+/// without recreating `MMDeviceEnumerator` / `IAudioEndpointVolume` on every poll!
+pub struct CachedVolumeEndpoint {
+    endpoint_id: String,
+    vol: Option<IAudioEndpointVolume>,
+}
+
+impl CachedVolumeEndpoint {
+    pub fn new() -> Self {
+        Self {
+            endpoint_id: String::new(),
+            vol: None,
+        }
+    }
+
+    fn ensure_bound(&mut self, endpoint_id: &str) -> Option<&IAudioEndpointVolume> {
+        if endpoint_id.is_empty() {
+            self.endpoint_id.clear();
+            self.vol = None;
+            return None;
+        }
+        if self.endpoint_id != endpoint_id || self.vol.is_none() {
+            self.endpoint_id.clear();
+            self.vol = None;
+            let _com = ComGuard::init_mta();
+            if let Ok(enumerator) = create_device_enumerator() {
+                let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    if let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr())) {
+                        if let Ok(v) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                            self.endpoint_id = endpoint_id.to_string();
+                            self.vol = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        self.vol.as_ref()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.vol = None;
+    }
+
+    pub fn get(&mut self, endpoint_id: &str) -> Option<(f32, bool)> {
+        let vol = self.ensure_bound(endpoint_id)?;
+        unsafe {
+            match (vol.GetMasterVolumeLevelScalar(), vol.GetMute()) {
+                (Ok(scalar), Ok(muted)) => Some((scalar, muted.as_bool())),
+                _ => {
+                    self.vol = None;
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn set(&mut self, endpoint_id: &str, scalar: f32, mute: bool) -> Result<(), String> {
+        let vol = self
+            .ensure_bound(endpoint_id)
+            .ok_or_else(|| "無法取得設備音量介面".to_string())?;
+        unsafe {
+            let r1 = vol.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), std::ptr::null());
+            let r2 = vol.SetMute(mute, std::ptr::null());
+            match (r1, r2) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(e), _) | (_, Err(e)) => {
+                    self.vol = None;
+                    Err(format!("設定硬體音量失敗: {e}"))
+                }
+            }
+        }
+    }
+}
+
 /// Read current Windows hardware endpoint volume (0.0..1.0) and mute state.
 pub fn get_endpoint_volume(endpoint_id: &str) -> Option<(f32, bool)> {
     if endpoint_id.is_empty() {
@@ -963,6 +1222,37 @@ mod tests {
             write_raw_frame(buf_i32.as_mut_ptr(), &fmt_i32, 0, &[0.25, -0.75]);
             assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 0) - 0.25).abs() < 1e-6);
             assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 1) - (-0.75)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn exclusive_format_candidates_valid_alignment_and_parse() {
+        let cands = build_exclusive_candidates(48_000, 2);
+        assert_eq!(cands.len(), 4);
+        let expected_formats = [
+            (SampleFormat::F32, 32u16, 8u16),
+            (SampleFormat::I32, 32u16, 8u16),
+            (SampleFormat::I32, 32u16, 8u16),
+            (SampleFormat::I16, 16u16, 4u16),
+        ];
+        for (cand, &(exp_sf, exp_bits, exp_align)) in cands.iter().zip(expected_formats.iter()) {
+            let wf = cand.Format;
+            let n_channels = wf.nChannels;
+            let n_samples = wf.nSamplesPerSec;
+            let bits = wf.wBitsPerSample;
+            let align = wf.nBlockAlign;
+            let avg_bytes = wf.nAvgBytesPerSec;
+            let cb_size = wf.cbSize;
+            assert_eq!(n_channels, 2);
+            assert_eq!(n_samples, 48_000);
+            assert_eq!(bits, exp_bits);
+            assert_eq!(align, exp_align);
+            assert_eq!(avg_bytes, 48_000 * exp_align as u32);
+            assert_eq!(cb_size, 22);
+            let parsed = unsafe { parse_waveformat(&cand.Format as *const WAVEFORMATEX) }
+                .expect("exclusive candidate must parse cleanly");
+            assert_eq!(parsed.sample_format, exp_sf);
+            assert_eq!(parsed.sample_rate, 48_000);
         }
     }
 }

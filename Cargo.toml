@@ -1,6 +1,6 @@
 [package]
 name = "true-stereo"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "True Stereo — Native-grade low-latency dual-device stereo audio aggregator for Windows"
 

@@ -104,6 +104,9 @@ pub struct AppConfig {
 
     /// Latency / stability profile.
     pub latency_profile: LatencyProfile,
+    /// Prefer Bit-Perfect WASAPI Exclusive mode (3-5 ms hardware period) on wired/USB outputs.
+    /// Automatically falls back to low-latency Shared mode if unsupported by a device.
+    pub exclusive_mode: bool,
 
     /// Master software trim in dB (-24.0 .. +6.0). Usually 0.0 dB.
     pub master_trim_db: f32,
@@ -139,6 +142,7 @@ impl Default for AppConfig {
             channel_mode: ChannelMapMode::DuplicateBoth,
             swap_lr: false,
             latency_profile: LatencyProfile::Balanced,
+            exclusive_mode: false,
             master_trim_db: 0.0,
             left_trim_db: 0.0,
             right_trim_db: 0.0,
@@ -281,5 +285,16 @@ mod tests {
         assert_eq!(parsed.right_device.friendly_name, "A1 RIGHT (USB Audio)");
         assert!((parsed.right_delay_ms - 1.5).abs() < 1e-6);
         assert_eq!(parsed.channel_mode, ChannelMapMode::DuplicateBoth);
+        assert!(!parsed.exclusive_mode);
+
+        // Verify backwards compatibility: v0.1.x config without `exclusive_mode` loads cleanly
+        let legacy_toml = r#"
+            swap_lr = true
+            left_delay_ms = 0.0
+            right_delay_ms = 0.0
+        "#;
+        let legacy: AppConfig = toml::from_str(legacy_toml).expect("legacy deserialize");
+        assert!(legacy.swap_lr);
+        assert!(!legacy.exclusive_mode);
     }
 }
