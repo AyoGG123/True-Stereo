@@ -298,6 +298,11 @@ impl PhaseCrossfader {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.old_tail.len()
+    }
+
+    #[inline]
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -313,6 +318,12 @@ impl PhaseCrossfader {
     /// Writable slice to populate with `len()` samples from the pre-jump timeline.
     pub fn tail_buf_mut(&mut self) -> &mut [f32] {
         &mut self.old_tail.as_mut_slice()[..self.len]
+    }
+
+    /// Writable slice of custom length `n` (clamped to pinned capacity) for dynamic-length crossfades.
+    pub fn tail_buf_mut_len(&mut self, n: usize) -> &mut [f32] {
+        let clamped = n.min(self.old_tail.len());
+        &mut self.old_tail.as_mut_slice()[..clamped]
     }
 
     /// Begin crossfading from `old_tail` to incoming newly-aligned samples.

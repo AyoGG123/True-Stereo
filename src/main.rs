@@ -18,7 +18,8 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--probe-engine") {
         let exclusive = args.iter().any(|a| a == "--exclusive");
-        run_live_engine_probe(exclusive);
+        let ultra_low = args.iter().any(|a| a == "--ultra-low");
+        run_live_engine_probe(exclusive, ultra_low);
         return Ok(());
     }
 
@@ -80,10 +81,10 @@ fn print_devices_cli() {
     }
 }
 
-fn run_live_engine_probe(exclusive: bool) {
+fn run_live_engine_probe(exclusive: bool, ultra_low: bool) {
     use crate::audio::engine::StereoEngine;
     use crate::audio::wasapi::{list_active_devices, DeviceFlow, TransportKind};
-    use crate::config::{AppConfig, CaptureMode};
+    use crate::config::{AppConfig, CaptureMode, LatencyProfile};
     use std::time::Duration;
 
     let renders = list_active_devices(DeviceFlow::Render, true).unwrap_or_default();
@@ -91,6 +92,9 @@ fn run_live_engine_probe(exclusive: bool) {
 
     let mut cfg = AppConfig::default();
     cfg.exclusive_mode = exclusive;
+    if ultra_low {
+        cfg.latency_profile = LatencyProfile::UltraLow;
+    }
     if let Some(vc) = captures.iter().find(|d| d.transport == TransportKind::Virtual) {
         cfg.capture_mode = CaptureMode::DirectCapture;
         cfg.input_device = vc.to_binding();
@@ -112,11 +116,11 @@ fn run_live_engine_probe(exclusive: bool) {
 
     let engine = StereoEngine::new(&cfg);
     engine.set_running(true);
-    for tick in 1..=8 {
+    for tick in 1..=16 {
         std::thread::sleep(Duration::from_millis(500));
         let snap = engine.snapshot();
         println!(
-            "[{:>3.1}s] Cap={:?}({}Hz) | L={:?} buf={:5.2}ms(tgt {:.1}) drift={:+6.1}ppm und={} pk={:.3} | R={:?} buf={:5.2}ms(tgt {:.1}) drift={:+6.1}ppm und={} pk={:.3}",
+            "[{:>3.1}s] Cap={:?}({}Hz) | L={:?} buf={:5.2}ms(tgt {:.1}) drift={:+6.1}ppm und={} sn={} | R={:?} buf={:5.2}ms(tgt {:.1}) drift={:+6.1}ppm und={} sn={}",
             tick as f32 * 0.5,
             snap.capture_state,
             snap.capture_sr,
@@ -125,13 +129,13 @@ fn run_live_engine_probe(exclusive: bool) {
             snap.left.target_ms,
             snap.left.drift_ppm,
             snap.left.underruns,
-            snap.left.peak_level,
+            snap.left.phase_snaps,
             snap.right.state,
             snap.right.buffer_ms,
             snap.right.target_ms,
             snap.right.drift_ppm,
             snap.right.underruns,
-            snap.right.peak_level,
+            snap.right.phase_snaps,
         );
     }
     let snap = engine.snapshot();

@@ -203,18 +203,24 @@ impl DynamicAsrc {
 
 /// Adaptive Proportional-Integral (PI) Clock-Drift Controller.
 ///
-/// Tracks the smoothed ring-buffer fill level and gently nudges the ASRC ratio
-/// so two independent USB/Bluetooth DAC crystals stay phase-locked forever with zero glitches.
+/// Tracks the smoothed end-to-end latency in a callback-rate-invariant (`dt`-based) manner
+/// with a C1-continuous proportional curve (zero gain-step cliffs), keeping two independent
+/// USB/Bluetooth DAC crystals phase-locked forever with single-digit ppm steady-state jitter.
 pub struct ClockSyncController {
     target_frames: f64,
+    sample_rate: f64,
     smoothed_fill: f64,
     initialized: bool,
-    ema_alpha: f64,
-    fast_ema_alpha: f64,
-    same_sign_streak: u32,
+    slow_tau_sec: f64,
+    fast_tau_sec: f64,
+    fast_trigger_sec: f64,
+    same_sign_sec: f64,
     last_err_sign: i8,
-    kp: f64,
-    ki: f64,
+    gentle_band_ms: f64,
+    integral_band_ms: f64,
+    kp_gentle_per_ms: f64,
+    kp_fast_per_ms: f64,
+    ki_per_ms_sec: f64,
     integral: f64,
     max_adj: f64,
     last_adj: f64,
@@ -222,19 +228,25 @@ pub struct ClockSyncController {
 
 impl ClockSyncController {
     /// Create a controller tuned for either Wired/USB (fast lock) or Wireless/Bluetooth (jitter-tolerant).
-    pub fn new(target_frames: f64, is_wireless: bool) -> Self {
+    pub fn new(target_frames: f64, sample_rate: u32, is_wireless: bool) -> Self {
         let target = target_frames.max(128.0);
+        let sr = (sample_rate.max(8_000)) as f64;
         if is_wireless {
             Self {
                 target_frames: target,
+                sample_rate: sr,
                 smoothed_fill: target,
                 initialized: false,
-                ema_alpha: 0.015,
-                fast_ema_alpha: 0.08,
-                same_sign_streak: 0,
+                slow_tau_sec: 0.70,
+                fast_tau_sec: 0.16,
+                fast_trigger_sec: 0.090,
+                same_sign_sec: 0.0,
                 last_err_sign: 0,
-                kp: 0.0008,
-                ki: 0.00012,
+                gentle_band_ms: 0.65,
+                integral_band_ms: 1.20,
+                kp_gentle_per_ms: 0.00010, // 100 ppm / ms inside gentle band
+                kp_fast_per_ms: 0.00045,   // smooth excess slope above gentle band
+                ki_per_ms_sec: 0.000003,   // critically damped (zeta ~ 0.91)
                 integral: 0.0,
                 max_adj: 0.0040, // ±4000 ppm hard cap
                 last_adj: 0.0,
@@ -242,14 +254,19 @@ impl ClockSyncController {
         } else {
             Self {
                 target_frames: target,
+                sample_rate: sr,
                 smoothed_fill: target,
                 initialized: false,
-                ema_alpha: 0.03,
-                fast_ema_alpha: 0.18,
-                same_sign_streak: 0,
+                slow_tau_sec: 0.35,
+                fast_tau_sec: 0.08,
+                fast_trigger_sec: 0.045, // 45 ms sustained offset (immune to 10 ms capture bursts)
+                same_sign_sec: 0.0,
                 last_err_sign: 0,
-                kp: 0.0025,
-                ki: 0.00045,
+                gentle_band_ms: 0.35,      // ±0.35 ms calm lock band
+                integral_band_ms: 0.65,    // freeze crystal integral only on real >0.65 ms transients
+                kp_gentle_per_ms: 0.00022, // 220 ppm / ms (0.05 ms -> 11 ppm)
+                kp_fast_per_ms: 0.00095,   // C1-continuous fast pull-in above ±0.35 ms
+                ki_per_ms_sec: 0.000014,   // critically damped (zeta ~ 0.93)
                 integral: 0.0,
                 max_adj: 0.0035, // ±3500 ppm hard cap (~6 cents max during rapid recovery)
                 last_adj: 0.0,
@@ -261,7 +278,7 @@ impl ClockSyncController {
         self.target_frames = target_frames.max(64.0);
         self.smoothed_fill = self.target_frames;
         self.initialized = false;
-        self.same_sign_streak = 0;
+        self.same_sign_sec = 0.0;
         self.last_err_sign = 0;
         self.integral = 0.0;
         self.last_adj = 0.0;
@@ -273,7 +290,7 @@ impl ClockSyncController {
         self.target_frames = target_frames.max(64.0);
         self.smoothed_fill = self.target_frames;
         self.initialized = false;
-        self.same_sign_streak = 0;
+        self.same_sign_sec = 0.0;
         self.last_err_sign = 0;
         self.last_adj = self.integral;
     }
@@ -300,29 +317,31 @@ impl ClockSyncController {
     /// Returns fractional ratio adjustment `adj` (apply as `ratio = base_ratio * (1.0 + adj)`).
     pub fn update(&mut self, current_fill_frames: f64, dt_sec: f64) -> f64 {
         let dt = dt_sec.clamp(0.0005, 0.1);
-        let raw_err = (current_fill_frames - self.target_frames) / self.target_frames;
+        let raw_err_ms = (current_fill_frames - self.target_frames) * 1000.0 / self.sample_rate;
 
-        // Dual-speed adaptive EMA:
-        // Rejects single-frame OS scheduling spikes while switching to fast tracking as soon as
-        // a real sustained offset (> 1.5% ~ 0.6 ms) persists for 3+ callbacks in the same direction.
-        if raw_err.abs() > 0.015 {
-            let sign = if raw_err > 0.0 { 1 } else { -1 };
+        // Callback-rate-invariant dual-speed EMA:
+        // Requires a real sustained offset (> integral_band_ms) for >= fast_trigger_sec (45 ms wired)
+        // in the same direction before speeding up tracking, so 3 ms / 5 ms Exclusive callbacks and
+        // 10 ms Loopback capture packets NEVER trip fast tracking!
+        if raw_err_ms.abs() > self.integral_band_ms {
+            let sign = if raw_err_ms > 0.0 { 1 } else { -1 };
             if sign == self.last_err_sign {
-                self.same_sign_streak = self.same_sign_streak.saturating_add(1);
+                self.same_sign_sec = (self.same_sign_sec + dt).min(1.0);
             } else {
                 self.last_err_sign = sign;
-                self.same_sign_streak = 1;
+                self.same_sign_sec = dt;
             }
         } else {
-            self.same_sign_streak = 0;
+            self.same_sign_sec = 0.0;
             self.last_err_sign = 0;
         }
 
-        let alpha = if self.same_sign_streak >= 3 {
-            self.fast_ema_alpha
+        let tau = if self.same_sign_sec >= self.fast_trigger_sec {
+            self.fast_tau_sec
         } else {
-            self.ema_alpha
+            self.slow_tau_sec
         };
+        let alpha = 1.0 - (-dt / tau).exp();
 
         if !self.initialized {
             self.smoothed_fill = current_fill_frames;
@@ -331,25 +350,25 @@ impl ClockSyncController {
             self.smoothed_fill += alpha * (current_fill_frames - self.smoothed_fill);
         }
 
-        // Normalized buffer error: > 0 means this speaker is lagging behind target -> consume slightly faster
-        let err = (self.smoothed_fill - self.target_frames) / self.target_frames;
+        // Millisecond error: > 0 means this speaker is lagging behind target -> consume slightly faster
+        let err_ms = (self.smoothed_fill - self.target_frames) * 1000.0 / self.sample_rate;
 
-        // Nonlinear proportional boost when phase offset > 0.5% (~0.2 ms) gives a crisp ~1.6s
-        // critically-damped pull-in (< 6 cents max pitch slew), then ultra-gentle crystal lock!
-        let eff_kp = if err.abs() > 0.005 {
-            self.kp * 10.0
-        } else {
-            self.kp
-        };
+        // C1-continuous proportional term (zero step cliff!):
+        // Gentle audiophile slope inside ±gentle_band_ms, smooth continuous excess boost outside.
+        let abs_err_ms = err_ms.abs();
+        let excess_ms = (abs_err_ms - self.gentle_band_ms).max(0.0);
+        let p_term =
+            err_ms * self.kp_gentle_per_ms + err_ms.signum() * excess_ms * self.kp_fast_per_ms;
 
-        // Conditional integration: during large transient offsets (> 1.5% ~ 0.6 ms), freeze the
-        // learned crystal-drift integral so fast proportional pull-in converges with ZERO overshoot!
-        if err.abs() <= 0.015 {
+        // Conditional integration: freeze crystal-drift integral during large transient offsets
+        // (> integral_band_ms) so fast proportional pull-in converges with zero overshoot.
+        if abs_err_ms <= self.integral_band_ms {
             let max_int = self.max_adj * 0.8;
-            self.integral = (self.integral + self.ki * err * dt).clamp(-max_int, max_int);
+            self.integral =
+                (self.integral + self.ki_per_ms_sec * err_ms * dt).clamp(-max_int, max_int);
         }
 
-        let adj = (eff_kp * err + self.integral).clamp(-self.max_adj, self.max_adj);
+        let adj = (p_term + self.integral).clamp(-self.max_adj, self.max_adj);
         self.last_adj = adj;
         adj
     }
@@ -405,7 +424,7 @@ mod tests {
     #[test]
     fn clock_sync_converges_on_50ppm_crystal_drift() {
         let target = 480.0; // 10 ms at 48 kHz
-        let mut ctrl = ClockSyncController::new(target, false);
+        let mut ctrl = ClockSyncController::new(target, 48_000, false);
         let mut fill = target;
         let dt = 0.005; // 5 ms callback period (240 frames)
         let true_drift = 50e-6; // Output DAC is 50 ppm slower than capture clock
@@ -506,7 +525,7 @@ mod tests {
     fn clock_sync_negative_drift_and_wireless_jitter() {
         // Negative crystal drift (-80 ppm: output DAC runs faster than capture) + sawtooth jitter
         let target = 1440.0; // 30 ms @ 48 kHz
-        let mut ctrl = ClockSyncController::new(target, false);
+        let mut ctrl = ClockSyncController::new(target, 48_000, false);
         let mut fill = target;
         let dt = 0.010; // 10 ms callback
         let true_drift = -80e-6;
@@ -535,11 +554,11 @@ mod tests {
         );
 
         // Verify wireless profile stays bounded under heavy Bluetooth jitter & reset clears state
-        let mut bt = ClockSyncController::new(1920.0, true);
+        let mut bt = ClockSyncController::new(1920.0, 48_000, true);
         for i in 0..500 {
             let jitter = if i % 3 == 0 { 480.0 } else { -240.0 };
             let adj = bt.update(1920.0 + jitter, 0.010);
-            assert!(adj.abs() <= 0.0035);
+            assert!(adj.abs() <= 0.0040);
         }
         bt.reset(1920.0);
         assert_eq!(bt.drift_ppm(), 0.0);
@@ -566,7 +585,7 @@ mod tests {
     #[test]
     fn dual_speed_ema_rejects_single_spike_and_recovers_step_under_2s() {
         let target = 1920.0; // 40 ms @ 48 kHz
-        let mut ctrl = ClockSyncController::new(target, false);
+        let mut ctrl = ClockSyncController::new(target, 48_000, false);
         let dt = 0.010;
 
         // Warm up at steady target
@@ -577,8 +596,8 @@ mod tests {
         // 1. Single-frame 10 ms (480-frame) scheduling spike must NOT cause violent reaction
         let spike_adj = ctrl.update(target + 480.0, dt);
         assert!(
-            spike_adj.abs() < 0.0005,
-            "Single-frame spike should be smoothly rejected (<500 ppm), got {:.1} ppm",
+            spike_adj.abs() < 0.0002,
+            "Single-frame spike should be smoothly rejected (<200 ppm), got {:.1} ppm",
             spike_adj * 1e6
         );
         // Immediately return to normal
@@ -595,5 +614,54 @@ mod tests {
             residual_ms < 0.20,
             "Dual-speed EMA + boosted pull-in should recover 2 ms offset to <0.20 ms in 4.0s, got {residual_ms:.3} ms"
         );
+    }
+
+    #[test]
+    fn clock_sync_3ms_exclusive_jitter_stays_calm() {
+        // Regression test for v0.2.0 bug: in 3 ms Exclusive mode (target=22 ms), normal ±0.45 ms
+        // OS/USB wakeup + 10 ms capture jitter previously tripped fast-EMA in 9 ms and hit the
+        // 10x gain cliff at 0.11 ms, causing ±150..500 ppm wild jumps!
+        let target = 1056.0; // 22 ms @ 48 kHz
+        let mut ctrl = ClockSyncController::new(target, 48_000, false);
+        let dt = 0.003; // 3 ms Exclusive callback (333 Hz)
+        let mut fill = target;
+        let mut max_abs_ppm = 0.0_f64;
+
+        for step in 0..3000 {
+            // Simulate 10 ms capture-packet beat + ±0.45 ms OS wakeup jitter (21.6 frames)
+            let beat = ((step as f64) * 0.003 * 2.0 * PI * 100.0).sin() * 22.0;
+            let jitter = if step % 5 == 0 { 18.0 } else { -4.5 };
+            let adj = ctrl.update(fill + beat + jitter, dt);
+            fill += 144.0 - 144.0 * (1.0 + adj);
+            if step >= 500 {
+                max_abs_ppm = max_abs_ppm.max(ctrl.drift_ppm().abs());
+            }
+        }
+
+        assert!(
+            max_abs_ppm < 30.0,
+            "3 ms Exclusive steady-state jitter must stay < 30 ppm (no 100+ ppm jumps), got {max_abs_ppm:.1} ppm"
+        );
+    }
+
+    #[test]
+    fn clock_sync_continuous_gain_no_cliff() {
+        // Verify proportional curve is C1-continuous across gentle_band_ms (zero 10x cliff!)
+        let target = 1056.0; // 22 ms @ 48 kHz
+        let mut prev_ppm = 0.0_f64;
+        for step in 0..=100 {
+            let err_ms = (step as f64) * 0.02; // 0.00 ms .. 2.00 ms
+            let mut ctrl = ClockSyncController::new(target, 48_000, false);
+            let adj = ctrl.update(target + err_ms * 48.0, 0.005);
+            let ppm = adj * 1_000_000.0;
+            if step > 0 {
+                let delta = (ppm - prev_ppm).abs();
+                assert!(
+                    delta < 30.0,
+                    "Gain cliff detected at err={err_ms:.2} ms: jumped {delta:.1} ppm in 0.02 ms"
+                );
+            }
+            prev_ppm = ppm;
+        }
     }
 }

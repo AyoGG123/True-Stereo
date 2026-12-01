@@ -449,12 +449,45 @@ pub struct WasapiRenderStream {
     pub client: IAudioClient,
     pub render_client: IAudioRenderClient,
     pub clock: Option<IAudioClock>,
+    pub clock_freq: u64,
     pub event_handle: HANDLE,
     pub format: StreamFormat,
     pub buffer_frames: u32,
     pub period_frames: u32,
     pub low_latency_active: bool,
     pub exclusive_active: bool,
+}
+
+impl WasapiRenderStream {
+    /// Query exact hardware DMA playback progress `(played_seconds, qpc_seconds)` from `IAudioClock`.
+    /// Returns `None` if the driver does not expose a valid hardware clock or QPC position.
+    #[inline]
+    pub fn hardware_play_position(&self) -> Option<(f64, f64)> {
+        if self.clock_freq == 0 {
+            return None;
+        }
+        let clock = self.clock.as_ref()?;
+        let mut dev_pos = 0u64;
+        let mut qpc_100ns = 0u64;
+        unsafe {
+            if clock.GetPosition(&mut dev_pos, Some(&mut qpc_100ns)).is_ok() && qpc_100ns > 0 {
+                let played_sec = (dev_pos as f64) / (self.clock_freq as f64);
+                let qpc_sec = (qpc_100ns as f64) * 1e-7;
+                return Some((played_sec, qpc_sec));
+            }
+        }
+        None
+    }
+}
+
+/// Select a rock-solid USB-friendly Exclusive period (5.0 ms sweet spot = 50,000 hns = 240 frames @ 48 kHz)
+/// to avoid generic `usbaudio.sys` 3.0 ms timer-slip bugs while still cutting latency by ~10 ms vs Shared mode.
+#[inline]
+fn select_exclusive_period_hns(min_hns: i64, default_hns: i64) -> i64 {
+    let target = 50_000_i64; // 5.0 ms (exact 5 USB Full-Speed 1 ms SOF frames)
+    let lo = min_hns.max(30_000);
+    let hi = default_hns.max(lo);
+    target.clamp(lo, hi)
 }
 
 impl Drop for WasapiRenderStream {
@@ -513,8 +546,8 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
         .GetDevicePeriod(Some(&mut default_hns), Some(&mut min_hns))
         .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
 
-    // Target minimum device period (clamped to >= 3 ms = 30,000 hns for stability across USB controllers)
-    let mut period_hns = min_hns.max(30_000).min(default_hns.max(30_000));
+    // Target 5.0 ms USB Exclusive sweet spot (avoids usbaudio.sys 3 ms timer-slip cliff)
+    let mut period_hns = select_exclusive_period_hns(min_hns, default_hns);
 
     let mix_ptr = client
         .GetMixFormat()
@@ -614,19 +647,25 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
         .GetService()
         .map_err(|e| format!("Exclusive GetService(IAudioRenderClient) failed: {e}"))?;
     let clock: Option<IAudioClock> = client.GetService().ok();
+    let clock_freq = clock
+        .as_ref()
+        .and_then(|c| c.GetFrequency().ok())
+        .unwrap_or(0);
 
     log::info!(
-        "Opened WASAPI Exclusive render stream: {} Hz, {:?}, buffer={} frames ({:.2} ms)",
+        "Opened WASAPI Exclusive render stream: {} Hz, {:?}, buffer={} frames ({:.2} ms), clock_freq={}",
         format.sample_rate,
         format.sample_format,
         buffer_frames,
-        (buffer_frames as f64) * 1000.0 / (format.sample_rate as f64)
+        (buffer_frames as f64) * 1000.0 / (format.sample_rate as f64),
+        clock_freq
     );
 
     Ok(WasapiRenderStream {
         client,
         render_client,
         clock,
+        clock_freq,
         event_handle,
         format,
         buffer_frames,
@@ -768,11 +807,16 @@ pub fn open_render_stream(
             .GetService()
             .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
         let clock: Option<IAudioClock> = active_client.GetService().ok();
+        let clock_freq = clock
+            .as_ref()
+            .and_then(|c| c.GetFrequency().ok())
+            .unwrap_or(0);
 
         Ok(WasapiRenderStream {
             client: active_client,
             render_client,
             clock,
+            clock_freq,
             event_handle,
             format,
             buffer_frames,
@@ -1254,5 +1298,17 @@ mod tests {
             assert_eq!(parsed.sample_format, exp_sf);
             assert_eq!(parsed.sample_rate, 48_000);
         }
+    }
+
+    #[test]
+    fn exclusive_period_picks_5ms_usb_sweet_spot() {
+        // Typical USB audio: min=3ms, default=10ms -> picks stable 5.0 ms (50,000 hns)
+        assert_eq!(select_exclusive_period_hns(30_000, 100_000), 50_000);
+        // Ultra-low driver: min=2ms, default=10ms -> picks 5.0 ms
+        assert_eq!(select_exclusive_period_hns(20_000, 100_000), 50_000);
+        // Higher minimum driver: min=6.4ms, default=10ms -> honors driver min 6.4 ms
+        assert_eq!(select_exclusive_period_hns(64_000, 100_000), 64_000);
+        // Compact default driver: min=2ms, default=4ms -> clamps to default 4.0 ms
+        assert_eq!(select_exclusive_period_hns(20_000, 40_000), 40_000);
     }
 }

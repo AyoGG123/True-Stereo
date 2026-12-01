@@ -741,6 +741,7 @@ fn capture_worker_loop(
         tel.set_state(WorkerState::Streaming);
         ring_l.set_producer_active(true);
         ring_r.set_producer_active(true);
+        let mut cap_packets = 0u64;
 
         // Inner real-time capture loop (zero heap allocations!)
         loop {
@@ -849,7 +850,15 @@ fn capture_worker_loop(
                     (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
                     Ordering::Release,
                 );
-                update_capture_origin(&params.capture_origin, master_n, sr, cap_now);
+                cap_packets = cap_packets.saturating_add(1);
+                let origin_alpha = if cap_packets <= 15 { 0.15 } else { 0.002 };
+                update_capture_origin_alpha(
+                    &params.capture_origin,
+                    master_n,
+                    sr,
+                    cap_now,
+                    origin_alpha,
+                );
 
                 // Track observed capture packet burst duration so output buffers stay mathematically underrun-free
                 if frames > 0 {
@@ -1034,14 +1043,24 @@ fn run_synthetic_test_tone_step(
 }
 
 fn update_capture_origin(origin_atomic: &AtomicF64, master_samples: u64, sr: u32, now_qpc: f64) {
+    update_capture_origin_alpha(origin_atomic, master_samples, sr, now_qpc, 0.002);
+}
+
+fn update_capture_origin_alpha(
+    origin_atomic: &AtomicF64,
+    master_samples: u64,
+    sr: u32,
+    now_qpc: f64,
+    alpha: f64,
+) {
     let inst = now_qpc - (master_samples as f64) / (sr.max(1) as f64);
     let prev = origin_atomic.load();
     // Only snap on real discontinuities (startup, resume from sleep, >40 ms stall).
-    // Routine 5-15 ms Windows / game launch scheduling jitter is smoothly filtered!
+    // Ultra-slow steady-state PLL (alpha=0.002 ~ 5s tau) eliminates shared L+R jitter wobble!
     if prev == 0.0 || (inst - prev).abs() > 0.040 {
         origin_atomic.store(inst);
     } else {
-        origin_atomic.store(prev + 0.03 * (inst - prev));
+        origin_atomic.store(prev + alpha * (inst - prev));
     }
 }
 
@@ -1063,6 +1082,12 @@ fn output_worker_loop(
     let mut stage_in = PinnedF32Buffer::new_zeroed(8192);
     let mut stage_out = PinnedF32Buffer::new_zeroed(8192);
 
+    // Per-worker Exclusive stability tracker: resets whenever user changes config or restarts engine.
+    let mut last_cfg_epoch = 0u64;
+    let mut exclusive_fault_count = 0u32;
+    let mut last_exclusive_fault_qpc = 0.0_f64;
+    let mut force_shared_fallback = false;
+
     while !shutdown.load(Ordering::Acquire) {
         if !params.running.load(Ordering::Acquire) || params.suspended.load(Ordering::Acquire) {
             tel.set_state(WorkerState::Idle);
@@ -1070,12 +1095,19 @@ fn output_worker_loop(
             tel.buffer_ms.store(0.0);
             tel.drift_ppm.store(0.0);
             ring.clear_consumer();
+            exclusive_fault_count = 0;
+            force_shared_fallback = false;
             thread::sleep(Duration::from_millis(40));
             continue;
         }
 
         let cfg_epoch = params.config_epoch.load(Ordering::Acquire);
-        let (binding, prefer_exclusive) = {
+        if cfg_epoch != last_cfg_epoch {
+            last_cfg_epoch = cfg_epoch;
+            exclusive_fault_count = 0;
+            force_shared_fallback = false;
+        }
+        let (binding, prefer_exclusive_cfg) = {
             let b = params.bindings.read();
             let dev = match side {
                 StereoSide::Left => b.left_device.clone(),
@@ -1083,6 +1115,7 @@ fn output_worker_loop(
             };
             (dev, b.exclusive_mode)
         };
+        let prefer_exclusive = prefer_exclusive_cfg && !force_shared_fallback;
 
         if binding.is_empty() {
             tel.set_state(WorkerState::Idle);
@@ -1155,11 +1188,12 @@ fn output_worker_loop(
 
         // Allocate pinned DSP state ONCE before starting WASAPI stream
         let mut asrc = DynamicAsrc::new(in_sr, out_sr);
-        let mut clock_ctrl = ClockSyncController::new(target_in_frames, is_wireless);
+        let mut clock_ctrl = ClockSyncController::new(target_in_frames, in_sr, is_wireless);
         let mut delay_line = FractionalDelayLine::new(out_sr, 250.0);
         let mut xfader = PhaseCrossfader::new(out_sr, 12.0);
         let mut fade = CosineFade::new(out_sr, 8.0);
         let mut gain_smoother = SmoothGain::new(out_sr as f64, 8.0, 1.0);
+        let mut watchdog = StreamHealthWatchdog::new(out_sr as f64);
 
         let total_worker_locked = asrc.locked_bytes()
             + delay_line.locked_bytes()
@@ -1182,12 +1216,17 @@ fn output_worker_loop(
         );
 
         // Pre-fill WASAPI render buffer with silence so Start() begins cleanly
+        let mut total_submitted_frames = 0u64;
         unsafe {
             if let Ok(buf) = stream.render_client.GetBuffer(stream.buffer_frames) {
                 let _ = buf;
-                let _ = stream
+                if stream
                     .render_client
-                    .ReleaseBuffer(stream.buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+                    .ReleaseBuffer(stream.buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT)
+                    .is_ok()
+                {
+                    total_submitted_frames = stream.buffer_frames as u64;
+                }
             }
         }
 
@@ -1199,7 +1238,9 @@ fn output_worker_loop(
         }
 
         ring.clear_consumer();
-        tel.clear_error();
+        if !force_shared_fallback {
+            tel.clear_error();
+        }
         tel.set_state(WorkerState::Syncing);
 
         let mut synced = false;
@@ -1209,6 +1250,7 @@ fn output_worker_loop(
         let mut stage_pos = 0usize;
         let mut stage_len = 0usize;
         let mut large_lag_streak = 0u32;
+        let mut exclusive_health_fault = false;
 
         // Inner real-time render loop (ZERO heap allocations, ZERO mutexes!)
         loop {
@@ -1303,8 +1345,29 @@ fn output_worker_loop(
                 StereoSide::Right => params.ring_offset_r.load(Ordering::Acquire),
             };
 
-            // Exact wall-clock play timestamp of the first sample we are about to write to WASAPI
-            let t_play_first = now + (padding as f64) / (out_sr as f64);
+            // Exact wall-clock play timestamp of the first sample we are about to write to WASAPI.
+            // In Exclusive mode, query hardware IAudioClock::GetPosition() so Windows thread wakeup
+            // jitter cancels out identically to Shared mode's GetCurrentPadding()!
+            let t_play_first = if stream.exclusive_active {
+                let buf_sec = (stream.buffer_frames as f64) / (out_sr as f64);
+                let fallback = now + buf_sec;
+                if let Some((played_sec, qpc_sec)) = stream.hardware_play_position() {
+                    let submitted_sec = (total_submitted_frames as f64) / (out_sr as f64);
+                    let queued_sec = submitted_sec - played_sec;
+                    if (qpc_sec - now).abs() < 0.050
+                        && queued_sec >= -0.002
+                        && queued_sec <= buf_sec * 3.5
+                    {
+                        qpc_sec + queued_sec.max(0.0)
+                    } else {
+                        fallback
+                    }
+                } else {
+                    fallback
+                }
+            } else {
+                now + (padding as f64) / (out_sr as f64)
+            };
 
             // Minimum safe software ring headroom before entering Streaming (prevents ping-pong re-starve)
             let render_period_ms = (stream.period_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
@@ -1366,6 +1429,8 @@ fn output_worker_loop(
                         tel.set_state(WorkerState::Recovering);
                         break;
                     }
+                    total_submitted_frames =
+                        total_submitted_frames.wrapping_add(frames_to_write as u64);
                     tel.buffer_ms
                         .store(cur_lat_frames * 1000.0 / (in_sr as f64));
                     continue;
@@ -1413,11 +1478,11 @@ fn output_worker_loop(
                 ((avail_now as f64) - 0.5 * expected_in).max(0.0)
             };
 
-            // Stage-2 Instant Phase Snap (12 ms click-free Hann crossfade):
+            // Stage-2 Instant Phase Snap (dynamic 4..12 ms click-free Hann crossfade + storm breaker):
             // If this channel was knocked > 5.5 ms behind the master timeline (e.g. +25 ms Apex/EAC
-            // freeze) for 3 consecutive callbacks, capture 12 ms of the old tail, snap read position
-            // straight to the aligned target timeline, and crossfade smoothly in 12 ms instead of
-            // waiting several seconds for ASRC drift pull-in!
+            // freeze) for 3 consecutive callbacks, capture 4..12 ms of the old tail, snap read position
+            // straight to the aligned target timeline, and crossfade smoothly instead of waiting several
+            // seconds for ASRC drift pull-in!
             let lag_frames = exact_latency_frames - target_frames;
             let lag_ms = lag_frames * 1000.0 / (in_sr as f64);
             if !force_starve_now
@@ -1425,10 +1490,14 @@ fn output_worker_loop(
                 && ring.is_producer_active()
                 && cap_origin != 0.0
                 && lag_ms > 5.5
+                && watchdog.can_snap(now)
             {
                 large_lag_streak = large_lag_streak.saturating_add(1);
                 if large_lag_streak >= 3 {
-                    let xf_len = xfader.len();
+                    let min_xf = ((out_sr as f64) * 0.004).round() as usize;
+                    let xf_len = ((lag_frames * 0.45).round() as usize)
+                        .clamp(min_xf, xfader.capacity())
+                        .min(xfader.capacity());
                     let xf_in_est = ((xf_len as f64) * asrc.current_ratio()).ceil() as usize;
                     let avail_total_now = ring.available_read() + (stage_len - stage_pos);
                     let desired_skip = (lag_frames - (xf_in_est as f64) - 16.0)
@@ -1438,18 +1507,20 @@ fn output_worker_loop(
                         && avail_total_now > xf_in_est + desired_skip + min_safe_ring
                     {
                         let pop_xf = (xf_in_est + 64).min(stage_in.len());
-                        let (got_xf, xf_starved) = asrc.process_with(xfader.tail_buf_mut(), || {
-                            if stage_pos >= stage_len {
-                                stage_pos = 0;
-                                stage_len = ring.pop_slice(&mut stage_in.as_mut_slice()[..pop_xf]);
-                                if stage_len == 0 {
-                                    return None;
+                        let (got_xf, xf_starved) =
+                            asrc.process_with(xfader.tail_buf_mut_len(xf_len), || {
+                                if stage_pos >= stage_len {
+                                    stage_pos = 0;
+                                    stage_len =
+                                        ring.pop_slice(&mut stage_in.as_mut_slice()[..pop_xf]);
+                                    if stage_len == 0 {
+                                        return None;
+                                    }
                                 }
-                            }
-                            let s = stage_in.as_slice()[stage_pos];
-                            stage_pos += 1;
-                            Some(s)
-                        });
+                                let s = stage_in.as_slice()[stage_pos];
+                                stage_pos += 1;
+                                Some(s)
+                            });
                         if !xf_starved && got_xf == xf_len {
                             // Advance directly to aligned target timeline (accounting for staged leftovers)
                             let staged_rem = stage_len - stage_pos;
@@ -1485,6 +1556,21 @@ fn output_worker_loop(
                             xfader.start(got_xf);
                             tel.phase_snaps.fetch_add(1, Ordering::Relaxed);
                             exact_latency_frames = target_frames;
+
+                            // Snap-storm circuit breaker: 3 snaps within 4s indicates a broken
+                            // hardware/USB DMA cadence (e.g. usbaudio.sys slip) -> auto-recover!
+                            if watchdog.record_snap(now) {
+                                log::warn!(
+                                    "{:?} phase-snap storm detected (exclusive={}); auto-recovering stream...",
+                                    side,
+                                    stream.exclusive_active
+                                );
+                                tel.set_error("偵測到異常時序漂移，自動重建音訊串流中...");
+                                tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                                tel.set_state(WorkerState::Recovering);
+                                exclusive_health_fault = stream.exclusive_active;
+                                break;
+                            }
                         }
                         large_lag_streak = 0;
                     }
@@ -1619,6 +1705,30 @@ fn output_worker_loop(
                 tel.set_state(WorkerState::Recovering);
                 break;
             }
+            total_submitted_frames = total_submitted_frames.wrapping_add(frames_to_write as u64);
+
+            // Monitor actual Exclusive hardware delivery cadence: catches silent usbaudio.sys
+            // event-period slips (e.g. 5 ms -> 6+ ms with S_OK) and auto-recovers cleanly!
+            if stream.exclusive_active {
+                if let Some(actual_sr) =
+                    watchdog.observe_exclusive_write(now, frames_to_write as u64)
+                {
+                    log::warn!(
+                        "{:?} Exclusive hardware cadence slipped ({:.0} Hz vs expected {} Hz); auto-recovering...",
+                        side,
+                        actual_sr,
+                        out_sr
+                    );
+                    tel.set_error(format!(
+                        "獨佔硬體節拍異常 ({:.0} Hz)，自動重建串流中...",
+                        actual_sr
+                    ));
+                    tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                    tel.set_state(WorkerState::Recovering);
+                    exclusive_health_fault = true;
+                    break;
+                }
+            }
 
             // Now that the smoothly ramped silence tail has been submitted, lock envelope strictly at 0.0
             // so the post-underrun fade-in starts cleanly from 0.000 with zero pop!
@@ -1634,6 +1744,22 @@ fn output_worker_loop(
             tel.peak_level.store(decayed);
         }
 
+        // Escalate repeated Exclusive cadence/storm faults within 60s to automatic Shared low-latency fallback
+        if exclusive_health_fault
+            && record_exclusive_fault(
+                &mut exclusive_fault_count,
+                &mut last_exclusive_fault_qpc,
+                qpc_now_seconds(),
+            )
+        {
+            force_shared_fallback = true;
+            log::warn!(
+                "{:?} Exclusive mode faulted twice within 60s; automatically falling back to Low-Latency Shared mode",
+                side
+            );
+            tel.set_error("獨佔模式反覆時序異常，已自動安全切換至共用低延遲模式");
+        }
+
         // Clear this channel's requested target latency while disconnected/recovering
         match side {
             StereoSide::Left => params.left_req_target_ms.store(0.0),
@@ -1645,6 +1771,91 @@ fn output_worker_loop(
             wait_for_retry_or_hotplug(&params, &shutdown, 220);
         }
     }
+}
+
+/// Real-time zero-allocation watchdog detecting phase-snap storms and silent Exclusive DMA cadence slips.
+struct StreamHealthWatchdog {
+    expected_sr: f64,
+    snap_times: [f64; 3],
+    snap_count: usize,
+    last_snap_qpc: f64,
+    cadence_win_start: f64,
+    cadence_win_frames: u64,
+    bad_cadence_windows: u32,
+}
+
+impl StreamHealthWatchdog {
+    fn new(expected_sr: f64) -> Self {
+        Self {
+            expected_sr: expected_sr.max(8_000.0),
+            snap_times: [0.0; 3],
+            snap_count: 0,
+            last_snap_qpc: -10.0,
+            cadence_win_start: 0.0,
+            cadence_win_frames: 0,
+            bad_cadence_windows: 0,
+        }
+    }
+
+    /// Enforce minimum 0.25 s cooldown between Stage-2 snaps so transient bursts never machine-gun.
+    #[inline]
+    fn can_snap(&self, now: f64) -> bool {
+        (now - self.last_snap_qpc) >= 0.25
+    }
+
+    /// Record a Stage-2 snap timestamp; returns `true` when >= 3 snaps occur within 4.0 s (storm!).
+    fn record_snap(&mut self, now: f64) -> bool {
+        self.last_snap_qpc = now;
+        let idx = self.snap_count % 3;
+        self.snap_times[idx] = now;
+        self.snap_count += 1;
+        if self.snap_count >= 3 {
+            let oldest = self.snap_times[self.snap_count % 3];
+            if (now - oldest) <= 4.0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Observe frames submitted in Exclusive mode; returns `Some(actual_sr)` if actual delivery rate
+    /// deviates > 2.5% from `expected_sr` for 2 consecutive 1.5 s windows (3.0 s sustained slip).
+    fn observe_exclusive_write(&mut self, now: f64, frames: u64) -> Option<f64> {
+        if self.cadence_win_start == 0.0 {
+            self.cadence_win_start = now;
+            self.cadence_win_frames = 0;
+            return None;
+        }
+        self.cadence_win_frames = self.cadence_win_frames.saturating_add(frames);
+        let elapsed = now - self.cadence_win_start;
+        if elapsed < 1.5 {
+            return None;
+        }
+        let actual_sr = (self.cadence_win_frames as f64) / elapsed;
+        let rel_err = (actual_sr - self.expected_sr).abs() / self.expected_sr;
+        self.cadence_win_start = now;
+        self.cadence_win_frames = 0;
+        if rel_err > 0.025 {
+            self.bad_cadence_windows = self.bad_cadence_windows.saturating_add(1);
+            if self.bad_cadence_windows >= 2 {
+                return Some(actual_sr);
+            }
+        } else {
+            self.bad_cadence_windows = 0;
+        }
+        None
+    }
+}
+
+/// Track Exclusive health faults over a 60 s window; returns `true` when automatic Shared fallback should engage.
+fn record_exclusive_fault(fault_count: &mut u32, last_fault_qpc: &mut f64, now: f64) -> bool {
+    if *fault_count > 0 && (now - *last_fault_qpc) <= 60.0 {
+        *fault_count += 1;
+    } else {
+        *fault_count = 1;
+    }
+    *last_fault_qpc = now;
+    *fault_count >= 2
 }
 
 /// Publish this channel's safe target latency (quantized to 0.5 ms) and return the exact shared
@@ -1832,7 +2043,7 @@ mod tests {
 
         // 2. Verify soft_reset preserves learned crystal drift & pulls 3ms phase error back fast
         let target = 1920.0; // 40 ms @ 48 kHz
-        let mut ctrl = ClockSyncController::new(target, false);
+        let mut ctrl = ClockSyncController::new(target, 48_000, false);
         let dt = 0.010;
         let true_drift = 60e-6; // +60 ppm
         let mut fill = target;
@@ -1914,5 +2125,72 @@ mod tests {
         assert_eq!(l, r, "MonoPinkNoise must be bit-identical across Left and Right");
         let peak_pink = l.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(peak_pink > 0.05 && peak_pink <= 0.45, "Pink noise peak out of range: {peak_pink}");
+    }
+
+    #[test]
+    fn watchdog_allows_normal_snaps_and_trips_on_storm() {
+        let mut wd = StreamHealthWatchdog::new(48_000.0);
+        // First snap (e.g. Apex Legends launch): allowed, cooldown blocks <0.25s, allows >=0.25s
+        assert!(wd.can_snap(10.0));
+        assert!(!wd.record_snap(10.0));
+        assert!(!wd.can_snap(10.10));
+        assert!(wd.can_snap(10.30));
+
+        // Occasional isolated snaps spaced apart (>4s window for 3) must NOT trip storm breaker
+        assert!(!wd.record_snap(11.0));
+        assert!(!wd.record_snap(16.0)); // 6s since t=10.0 -> healthy
+
+        // Rapid snap storm (3 snaps within 4.0s) MUST trip circuit breaker!
+        assert!(!wd.record_snap(20.0));
+        assert!(!wd.record_snap(20.5));
+        assert!(wd.record_snap(21.0));
+    }
+
+    #[test]
+    fn watchdog_detects_silent_exclusive_cadence_slip() {
+        let mut wd = StreamHealthWatchdog::new(48_000.0);
+        let mut t = 1.0_f64;
+
+        // 1. Healthy 5 ms Exclusive cadence (240 frames / 5.0 ms = 48,000 Hz) for 4 seconds -> None
+        for _ in 0..800 {
+            assert!(
+                wd.observe_exclusive_write(t, 240).is_none(),
+                "Healthy 48 kHz Exclusive cadence must never false-trigger"
+            );
+            t += 0.005;
+        }
+
+        // 2. Simulated usbaudio.sys silent slip: 240 frames / 6.0 ms = 40,000 Hz (-16.7%, S_OK!)
+        let mut tripped = None;
+        for _ in 0..700 {
+            if let Some(sr) = wd.observe_exclusive_write(t, 240) {
+                tripped = Some(sr);
+                break;
+            }
+            t += 0.006;
+        }
+        let actual_sr = tripped.expect("Cadence watchdog must detect 40 kHz slip within ~3 seconds");
+        assert!(
+            (actual_sr - 40_000.0).abs() < 500.0,
+            "Expected detected cadence ~40000 Hz, got {actual_sr:.1} Hz"
+        );
+    }
+
+    #[test]
+    fn exclusive_fault_escalation_engages_shared_fallback_after_two_faults() {
+        let mut count = 0u32;
+        let mut last = 0.0_f64;
+
+        // 1st fault -> retry Exclusive cleanly first
+        assert!(!record_exclusive_fault(&mut count, &mut last, 10.0));
+        assert_eq!(count, 1);
+
+        // Fault > 60s later -> window expired, still only 1 fault
+        assert!(!record_exclusive_fault(&mut count, &mut last, 90.0));
+        assert_eq!(count, 1);
+
+        // 2nd fault within 60s -> escalate to automatic Shared low-latency fallback!
+        assert!(record_exclusive_fault(&mut count, &mut last, 115.0));
+        assert_eq!(count, 2);
     }
 }
