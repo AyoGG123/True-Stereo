@@ -839,20 +839,21 @@ fn capture_worker_loop(
 
             let mut fatal_err: Option<String> = None;
             let mut batch_frames = 0usize;
+            let mut max_pkt_frames = 0usize;
             let mut batch_had_discontinuity = false;
             let mut batch_master_n = 0u64;
 
-            // In LoopbackRender mode, the silent keep-alive render event can wake ~0.2-1.0 ms
+            // In LoopbackRender mode, the silent keep-alive render event can wake ~0.5-3.0 ms
             // before audiodg commits the Loopback capture packet. If pass 0 finds 0 queued frames,
-            // yield 1 ms and re-check once so we grab the 10 ms packet promptly instead of sleeping
-            // another full period and doubling the sawtooth into 20 ms bursts.
+            // yield 1 ms up to 3 times so we grab the 10 ms packet promptly instead of sleeping
+            // another full 10 ms period and doubling the sawtooth into 20 ms bursts.
             let max_passes = if stream.event_driven && stream.loopback_keepalive.is_some() {
-                2
+                4
             } else {
                 1
             };
             for pass in 0..max_passes {
-                if pass == 1 {
+                if pass > 0 {
                     thread::sleep(Duration::from_millis(1));
                 }
                 loop {
@@ -941,6 +942,7 @@ fn capture_worker_loop(
                         Ordering::Release,
                     );
                     batch_frames = batch_frames.saturating_add(frames);
+                    max_pkt_frames = max_pkt_frames.max(frames);
                     batch_had_discontinuity |= is_discontinuity;
                     batch_master_n = master_n;
 
@@ -966,8 +968,11 @@ fn capture_worker_loop(
                 };
                 last_cap_qpc = cap_now;
                 cap_packets = cap_packets.saturating_add(1);
+                // Measure the device's true single-packet period (`max_pkt_frames`, e.g. 10 ms on
+                // Voicemeeter VAIO), NOT coalesced multi-packet `batch_frames` — otherwise occasional
+                // 2x10 ms loopback coalescing inflates Exclusive mode from 26 ms up to 42-46 ms!
                 let period_ms =
-                    period_tracker.observe(batch_frames, sr, cap_now, batch_had_discontinuity);
+                    period_tracker.observe(max_pkt_frames, sr, cap_now, batch_had_discontinuity);
 
                 if !origin_published {
                     let inst = cap_now - (batch_master_n as f64) / (sr.max(1) as f64);
@@ -1613,6 +1618,7 @@ fn output_worker_loop(
         let mut large_lag_streak = 0u32;
         let mut exclusive_health_fault = false;
         let mut exclusive_dma_reset = false;
+        let mut exclusive_dma_counts_storm = false;
         let mut excl_baseline_published = false;
 
         // Inner real-time render loop (ZERO heap allocations, ZERO mutexes!)
@@ -1639,6 +1645,7 @@ fn output_worker_loop(
                     );
                     tel.set_error("系統卡頓導致獨佔中斷逾時，自動重建串流以恢復相位...");
                     exclusive_dma_reset = true;
+                    exclusive_dma_counts_storm = true;
                 } else {
                     log::warn!(
                         "{:?} Exclusive event timed out before stream synced (driver not signaling); rebuilding...",
@@ -1783,6 +1790,7 @@ fn output_worker_loop(
                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
                         tel.set_state(WorkerState::Recovering);
                         exclusive_dma_reset = true;
+                        exclusive_dma_counts_storm = true;
                         break;
                     }
                 }
@@ -2188,7 +2196,7 @@ fn output_worker_loop(
         }
 
         // Escalate repeated severe Exclusive driver faults (2 within 60s) OR sustained DMA underrun
-        // storms (4 within 30s) to COORDINATED Shared low-latency fallback for BOTH L & R together!
+        // storms (6 within 15s) to COORDINATED Shared low-latency fallback for BOTH L & R together!
         let now_exit = qpc_now_seconds();
         let severe_escalate = exclusive_health_fault
             && record_exclusive_fault(
@@ -2196,7 +2204,8 @@ fn output_worker_loop(
                 &mut last_exclusive_fault_qpc,
                 now_exit,
             );
-        let dma_storm_escalate = exclusive_dma_reset && dma_reset_storm.record_reset(now_exit);
+        let dma_storm_escalate =
+            exclusive_dma_counts_storm && dma_reset_storm.record_reset(now_exit);
         if severe_escalate || dma_storm_escalate {
             params.downgrade_output_mode_tier(OutputModeTier::SharedLowLatency);
             log::warn!(
@@ -2609,33 +2618,34 @@ impl ExclusiveClockTracker {
     }
 }
 
-/// Tracks Exclusive DMA underrun resets; isolated game/EAC stalls rebuild cleanly in Exclusive mode,
-/// while a sustained storm (>= 4 DMA resets within 30 s) escalates both L & R to Shared fallback.
+/// Tracks Exclusive DMA underrun resets; normal game/EAC loading hitches rebuild cleanly in
+/// Exclusive mode, while a continuous storm (>= 6 DMA resets within 15 s) escalates both L & R
+/// to coordinated Shared fallback so Exclusive mode never loops indefinitely on broken drivers.
 struct DmaResetStormTracker {
-    times: [f64; 4],
+    times: [f64; 6],
     count: usize,
 }
 
 impl DmaResetStormTracker {
     fn new() -> Self {
         Self {
-            times: [0.0; 4],
+            times: [0.0; 6],
             count: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.times = [0.0; 4];
+        self.times = [0.0; 6];
         self.count = 0;
     }
 
     fn record_reset(&mut self, now: f64) -> bool {
-        let idx = self.count % 4;
+        let idx = self.count % 6;
         self.times[idx] = now;
         self.count += 1;
-        if self.count >= 4 {
-            let oldest = self.times[self.count % 4];
-            if (now - oldest) <= 30.0 {
+        if self.count >= 6 {
+            let oldest = self.times[self.count % 6];
+            if (now - oldest) <= 15.0 {
                 return true;
             }
         }
@@ -3384,17 +3394,21 @@ mod tests {
     #[test]
     fn dma_reset_storm_tracker_allows_isolated_stalls_and_trips_on_storm() {
         let mut storm = DmaResetStormTracker::new();
-        // Isolated Apex/EAC stalls spaced out over >30 s stay in Exclusive mode
+        // Normal Apex/EAC map-load hitches (e.g. 4-5 over 20s) must stay in Exclusive mode!
         assert!(!storm.record_reset(10.0));
-        assert!(!storm.record_reset(25.0));
-        assert!(!storm.record_reset(45.0));
-        assert!(!storm.record_reset(65.0)); // 55 s since t=10.0 -> healthy
+        assert!(!storm.record_reset(14.0));
+        assert!(!storm.record_reset(18.0));
+        assert!(!storm.record_reset(22.0));
+        assert!(!storm.record_reset(26.0)); // 16 s since t=10.0 -> healthy
+        assert!(!storm.record_reset(30.0)); // 16 s since t=14.0 -> healthy
 
-        // Sustained storm (4 DMA resets within 30 s) escalates to coordinated Shared fallback!
+        // Continuous broken-driver storm (6 DMA resets within 15 s) escalates to coordinated Shared fallback!
         assert!(!storm.record_reset(100.0));
+        assert!(!storm.record_reset(102.0));
+        assert!(!storm.record_reset(104.0));
+        assert!(!storm.record_reset(106.0));
         assert!(!storm.record_reset(108.0));
-        assert!(!storm.record_reset(115.0));
-        assert!(storm.record_reset(122.0));
+        assert!(storm.record_reset(112.0));
     }
 
     #[test]
