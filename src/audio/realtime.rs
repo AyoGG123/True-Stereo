@@ -26,12 +26,12 @@ impl AtomicF32 {
 
     #[inline]
     pub fn load(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.0.load(Ordering::Acquire))
     }
 
     #[inline]
     pub fn store(&self, v: f32) {
-        self.0.store(v.to_bits(), Ordering::Relaxed);
+        self.0.store(v.to_bits(), Ordering::Release);
     }
 }
 
@@ -46,12 +46,12 @@ impl AtomicF64 {
 
     #[inline]
     pub fn load(&self) -> f64 {
-        f64::from_bits(self.0.load(Ordering::Relaxed))
+        f64::from_bits(self.0.load(Ordering::Acquire))
     }
 
     #[inline]
     pub fn store(&self, v: f64) {
-        self.0.store(v.to_bits(), Ordering::Relaxed);
+        self.0.store(v.to_bits(), Ordering::Release);
     }
 }
 

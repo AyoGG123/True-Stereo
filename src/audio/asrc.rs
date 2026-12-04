@@ -313,6 +313,21 @@ impl ClockSyncController {
         self.last_adj * 1_000_000.0
     }
 
+    /// Learned steady-state hardware crystal drift integral (fractional ratio).
+    pub fn integral(&self) -> f64 {
+        self.integral
+    }
+
+    /// Seed the controller with a previously learned crystal drift integral (e.g. across a fast
+    /// Exclusive DMA reset on the same DAC) so post-rebuild phase holds 0.00 ms immediately.
+    pub fn set_initial_integral(&mut self, val: f64) {
+        if val.is_finite() {
+            let max_int = self.max_adj * 0.8;
+            self.integral = val.clamp(-max_int, max_int);
+            self.last_adj = self.integral;
+        }
+    }
+
     /// Update controller with current ring-buffer fill level (in input frames) and elapsed `dt_sec`.
     /// Returns fractional ratio adjustment `adj` (apply as `ratio = base_ratio * (1.0 + adj)`).
     pub fn update(&mut self, current_fill_frames: f64, dt_sec: f64) -> f64 {

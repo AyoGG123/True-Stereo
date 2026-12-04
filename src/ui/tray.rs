@@ -158,6 +158,9 @@ impl TrayController {
             } else if event.id == toggle_id {
                 // Apply immediately in background even while hidden
                 let cur = params.running.load(Ordering::Acquire);
+                if cur {
+                    params.reset_output_mode_tier();
+                }
                 params.running.store(!cur, Ordering::Release);
                 ctx_menu.request_repaint();
                 let _ = tx_menu.send(TrayCommand::ToggleRunning);

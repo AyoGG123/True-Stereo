@@ -490,10 +490,32 @@ fn select_exclusive_period_hns(min_hns: i64, default_hns: i64) -> i64 {
     target.clamp(lo, hi)
 }
 
+/// Coordinated WASAPI output pipeline tier shared in lockstep across Left & Right wired/USB workers.
+/// Prevents asymmetric hidden latency splits (e.g. Exclusive vs Shared, or 3 ms IAudioClient3 vs 10 ms Shared).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum OutputModeTier {
+    Exclusive = 0,
+    SharedLowLatency = 1,
+    SharedStandard = 2,
+}
+
+impl OutputModeTier {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SharedLowLatency,
+            2 => Self::SharedStandard,
+            _ => Self::Exclusive,
+        }
+    }
+}
+
 impl Drop for WasapiRenderStream {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+            let _ = self.client.Reset();
             if !self.event_handle.is_invalid() {
                 let _ = CloseHandle(self.event_handle);
             }
@@ -533,25 +555,32 @@ fn build_exclusive_candidates(sample_rate: u32, channels: u16) -> Vec<WAVEFORMAT
     ]
 }
 
+enum ExclusiveOpenError {
+    DeviceInUse(String),
+    Unavailable(String),
+}
+
 /// Attempt to open a Bit-Perfect Event-Driven WASAPI Exclusive stream (typically 3-5 ms on USB audio).
 /// Handles `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` automatically per official Microsoft WASAPI spec.
-unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderStream, String> {
+unsafe fn try_open_exclusive_render(
+    device: &IMMDevice,
+) -> Result<WasapiRenderStream, ExclusiveOpenError> {
     let mut client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("Exclusive Activate failed: {e}"))?;
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("Exclusive Activate failed: {e}")))?;
 
     let mut default_hns = 0i64;
     let mut min_hns = 0i64;
     client
         .GetDevicePeriod(Some(&mut default_hns), Some(&mut min_hns))
-        .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("GetDevicePeriod failed: {e}")))?;
 
     // Target 5.0 ms USB Exclusive sweet spot (avoids usbaudio.sys 3 ms timer-slip cliff)
     let mut period_hns = select_exclusive_period_hns(min_hns, default_hns);
 
     let mix_ptr = client
         .GetMixFormat()
-        .map_err(|e| format!("Exclusive GetMixFormat failed: {e}"))?;
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("Exclusive GetMixFormat failed: {e}")))?;
     let base_sr = (*mix_ptr).nSamplesPerSec.max(44_100);
     let base_ch = (*mix_ptr).nChannels.clamp(1, 2);
     CoTaskMemFree(Some(mix_ptr as *const _));
@@ -588,7 +617,9 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
             .is_ok();
 
     if chosen.is_none() && !use_legacy {
-        return Err("裝置不支援標準 Exclusive 格式".to_string());
+        return Err(ExclusiveOpenError::Unavailable(
+            "裝置不支援標準 Exclusive 格式".to_string(),
+        ));
     }
 
     let wf_ptr: *const WAVEFORMATEX = if let Some(ref ext) = chosen {
@@ -596,7 +627,7 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
     } else {
         &legacy_16 as *const WAVEFORMATEX
     };
-    let format = parse_waveformat(wf_ptr)?;
+    let format = parse_waveformat(wf_ptr).map_err(ExclusiveOpenError::Unavailable)?;
 
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -607,17 +638,28 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
         None,
     );
 
+    let map_init_err = |ctx: &str, e: windows::core::Error| {
+        let msg = format_wasapi_err(ctx, e.clone());
+        if e.code().0 == AUDCLNT_E_DEVICE_IN_USE_HR {
+            ExclusiveOpenError::DeviceInUse(msg)
+        } else {
+            ExclusiveOpenError::Unavailable(msg)
+        }
+    };
+
     if let Err(e) = init_res {
         if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR {
             // Re-align period to exact hardware DMA granularity and re-initialize a fresh IAudioClient
-            let aligned_frames = client
-                .GetBufferSize()
-                .map_err(|e2| format!("Exclusive aligned GetBufferSize failed: {e2}"))?;
+            let aligned_frames = client.GetBufferSize().map_err(|e2| {
+                ExclusiveOpenError::Unavailable(format!(
+                    "Exclusive aligned GetBufferSize failed: {e2}"
+                ))
+            })?;
             period_hns = ((10_000_000.0 * (aligned_frames as f64) / (format.sample_rate as f64))
                 + 0.5) as i64;
-            client = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e2| format!("Exclusive re-Activate failed: {e2}"))?;
+            client = device.Activate(CLSCTX_ALL, None).map_err(|e2| {
+                ExclusiveOpenError::Unavailable(format!("Exclusive re-Activate failed: {e2}"))
+            })?;
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -627,25 +669,39 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
                     wf_ptr,
                     None,
                 )
-                .map_err(|e2| format_wasapi_err("Exclusive aligned Initialize 失敗", e2))?;
+                .map_err(|e2| map_init_err("Exclusive aligned Initialize 失敗", e2))?;
         } else {
-            return Err(format_wasapi_err("Exclusive Initialize 失敗", e));
+            return Err(map_init_err("Exclusive Initialize 失敗", e));
         }
     }
 
-    let event_handle =
-        CreateEventW(None, false, false, None).map_err(|e| format!("CreateEventW failed: {e}"))?;
+    let event_handle = CreateEventW(None, false, false, None)
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("CreateEventW failed: {e}")))?;
     if let Err(e) = client.SetEventHandle(event_handle) {
         let _ = CloseHandle(event_handle);
-        return Err(format!("Exclusive SetEventHandle failed: {e}"));
+        return Err(ExclusiveOpenError::Unavailable(format!(
+            "Exclusive SetEventHandle failed: {e}"
+        )));
     }
 
-    let buffer_frames = client
-        .GetBufferSize()
-        .map_err(|e| format!("Exclusive GetBufferSize failed: {e}"))?;
-    let render_client: IAudioRenderClient = client
-        .GetService()
-        .map_err(|e| format!("Exclusive GetService(IAudioRenderClient) failed: {e}"))?;
+    let buffer_frames = match client.GetBufferSize() {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = CloseHandle(event_handle);
+            return Err(ExclusiveOpenError::Unavailable(format!(
+                "Exclusive GetBufferSize failed: {e}"
+            )));
+        }
+    };
+    let render_client: IAudioRenderClient = match client.GetService() {
+        Ok(rc) => rc,
+        Err(e) => {
+            let _ = CloseHandle(event_handle);
+            return Err(ExclusiveOpenError::Unavailable(format!(
+                "Exclusive GetService(IAudioRenderClient) failed: {e}"
+            )));
+        }
+    };
     let clock: Option<IAudioClock> = client.GetService().ok();
     let clock_freq = clock
         .as_ref()
@@ -675,18 +731,37 @@ unsafe fn try_open_exclusive_render(device: &IMMDevice) -> Result<WasapiRenderSt
     })
 }
 
-/// Open an event-driven WASAPI Render stream.
-/// When `prefer_exclusive` is true on a wired/USB device, tries Bit-Perfect Exclusive mode first
-/// (3-5 ms hardware period) and gracefully falls back to `IAudioClient3` Low-Latency Shared mode.
+/// Open an event-driven WASAPI Render stream at the requested coordinated `OutputModeTier`.
+/// On wired/USB devices:
+/// - `Exclusive`: tries Bit-Perfect Exclusive mode (5 ms sweet spot), falling back to `IAudioClient3` / Shared.
+/// - `SharedLowLatency`: tries `IAudioClient3` minimal shared period, falling back to standard Shared.
+/// - `SharedStandard`: opens standard event-driven Shared mode directly (locks peer symmetry).
 pub fn open_render_stream(
     device: &IMMDevice,
     transport: TransportKind,
-    prefer_exclusive: bool,
+    requested_tier: OutputModeTier,
 ) -> Result<WasapiRenderStream, String> {
+    let prefer_exclusive = requested_tier == OutputModeTier::Exclusive;
+    let allow_low_latency_shared = requested_tier <= OutputModeTier::SharedLowLatency;
+
     if prefer_exclusive && !transport.is_wireless() {
         match unsafe { try_open_exclusive_render(device) } {
             Ok(s) => return Ok(s),
-            Err(e) => {
+            Err(ExclusiveOpenError::DeviceInUse(e)) => {
+                // During fast Exclusive stream resets, usbaudio.sys may still be releasing the prior
+                // KS pin for ~10-35 ms. Retry Exclusive once cleanly before reporting busy.
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                match unsafe { try_open_exclusive_render(device) } {
+                    Ok(s) => return Ok(s),
+                    Err(ExclusiveOpenError::DeviceInUse(e2)) => return Err(e2),
+                    Err(ExclusiveOpenError::Unavailable(e2)) => {
+                        log::info!(
+                            "Exclusive mode unavailable after retry ({e}; {e2}); falling back to low-latency shared mode"
+                        );
+                    }
+                }
+            }
+            Err(ExclusiveOpenError::Unavailable(e)) => {
                 log::info!("Exclusive mode unavailable ({e}); falling back to low-latency shared mode");
             }
         }
@@ -711,7 +786,7 @@ pub fn open_render_stream(
         let mut active_client = client;
 
         let init_res = if let (Ok(c3), Ok(_fmt)) = (&client3, &format) {
-            if !transport.is_wireless() {
+            if allow_low_latency_shared && !transport.is_wireless() {
                 let mut default_p = 0u32;
                 let mut fund_p = 0u32;
                 let mut min_p = 0u32;
@@ -800,12 +875,20 @@ pub fn open_render_stream(
             return Err(format!("SetEventHandle failed: {e}"));
         }
 
-        let buffer_frames = active_client
-            .GetBufferSize()
-            .map_err(|e| format!("GetBufferSize failed: {e}"))?;
-        let render_client: IAudioRenderClient = active_client
-            .GetService()
-            .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
+        let buffer_frames = match active_client.GetBufferSize() {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = CloseHandle(event_handle);
+                return Err(format!("GetBufferSize failed: {e}"));
+            }
+        };
+        let render_client: IAudioRenderClient = match active_client.GetService() {
+            Ok(rc) => rc,
+            Err(e) => {
+                let _ = CloseHandle(event_handle);
+                return Err(format!("GetService(IAudioRenderClient) failed: {e}"));
+            }
+        };
         let clock: Option<IAudioClock> = active_client.GetService().ok();
         let clock_freq = clock
             .as_ref()
