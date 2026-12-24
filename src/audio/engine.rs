@@ -1,4 +1,5 @@
 use crate::audio::asrc::{ClockSyncController, DynamicAsrc};
+use crate::audio::diag;
 use crate::audio::dsp::{
     db_to_linear, soft_clip, write_channel_frame, CosineFade, FadeState, FractionalDelayLine,
     PhaseCrossfader, SmoothGain, StereoSide,
@@ -13,7 +14,7 @@ use crate::audio::wasapi::{
     resolve_bound_device, write_raw_frame, ComGuard, DeviceFlow, OutputModeTier, TransportKind,
 };
 use crate::config::{AppConfig, CaptureMode, ChannelMapMode, DeviceBinding, LatencyProfile};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -152,6 +153,9 @@ pub struct LiveParams {
     pub right_excl_baseline_sec: AtomicF64,
     pub left_excl_stream_key: AtomicU64,
     pub right_excl_stream_key: AtomicU64,
+    /// Coordinated adaptive headroom (ms) bumped gently after recurring real starves.
+    pub adaptive_headroom_ms: AtomicF32,
+    adaptive_headroom: Mutex<AdaptiveHeadroomTracker>,
     /// Optional one-shot stress fault injection per side (0 = none, 1..=500 = sleep N ms, 9999 = force starve).
     pub inject_fault_l: AtomicU32,
     pub inject_fault_r: AtomicU32,
@@ -208,6 +212,8 @@ impl LiveParams {
             right_excl_baseline_sec: AtomicF64::new(f64::NAN),
             left_excl_stream_key: AtomicU64::new(0),
             right_excl_stream_key: AtomicU64::new(0),
+            adaptive_headroom_ms: AtomicF32::new(0.0),
+            adaptive_headroom: Mutex::new(AdaptiveHeadroomTracker::new()),
             inject_fault_l: AtomicU32::new(0),
             inject_fault_r: AtomicU32::new(0),
             bindings: RwLock::new(EngineBindings {
@@ -229,14 +235,12 @@ impl LiveParams {
             },
             Ordering::Relaxed,
         );
-        self.latency_profile.store(
-            match cfg.latency_profile {
-                LatencyProfile::UltraLow => 0,
-                LatencyProfile::Balanced => 1,
-                LatencyProfile::Safe => 2,
-            },
-            Ordering::Relaxed,
-        );
+        let new_profile = match cfg.latency_profile {
+            LatencyProfile::UltraLow => 0,
+            LatencyProfile::Balanced => 1,
+            LatencyProfile::Safe => 2,
+        };
+        let profile_changed = self.latency_profile.swap(new_profile, Ordering::Relaxed) != new_profile;
         self.master_trim_db.store(cfg.master_trim_db);
         self.left_trim_db.store(cfg.left_trim_db);
         self.right_trim_db.store(cfg.right_trim_db);
@@ -261,6 +265,9 @@ impl LiveParams {
                 b.exclusive_mode = cfg.exclusive_mode;
                 need_rebind = true;
             }
+        }
+        if need_rebind || profile_changed {
+            self.reset_adaptive_headroom();
         }
         if need_rebind {
             self.reset_output_mode_tier();
@@ -291,6 +298,13 @@ impl LiveParams {
             ) {
                 Ok(_) => {
                     self.mode_epoch.fetch_add(1, Ordering::Release);
+                    diag::log_event(
+                        "MODE",
+                        format!(
+                            "OutputModeTier downgraded to {:?}",
+                            OutputModeTier::from_u8(target)
+                        ),
+                    );
                     return true;
                 }
                 Err(actual) => cur = actual,
@@ -307,6 +321,33 @@ impl LiveParams {
         {
             self.mode_epoch.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub fn record_real_starve(&self, now_qpc: f64) -> Option<f32> {
+        let mut tracker = self.adaptive_headroom.lock();
+        let next = tracker.record_starve(now_qpc);
+        if let Some(ms) = next {
+            self.adaptive_headroom_ms.store(ms);
+        }
+        next
+    }
+
+    pub fn maybe_decay_adaptive_headroom(&self, now_qpc: f64) -> Option<f32> {
+        if self.adaptive_headroom_ms.load() <= 0.0 {
+            return None;
+        }
+        let mut tracker = self.adaptive_headroom.lock();
+        let next = tracker.maybe_decay(now_qpc);
+        if let Some(ms) = next {
+            self.adaptive_headroom_ms.store(ms);
+        }
+        next
+    }
+
+    pub fn reset_adaptive_headroom(&self) {
+        let mut tracker = self.adaptive_headroom.lock();
+        let val = tracker.reset();
+        self.adaptive_headroom_ms.store(val);
     }
 
     pub fn get_channel_mode(&self) -> ChannelMapMode {
@@ -461,6 +502,18 @@ pub struct StereoEngine {
 impl StereoEngine {
     pub fn new(initial_config: &AppConfig) -> Self {
         let _ = boost_process_priority();
+        diag::log_event(
+            "ENGINE",
+            format!(
+                "Engine started: capture={:?} ({}), left={}, right={}, profile={:?}, exclusive={}",
+                initial_config.capture_mode,
+                initial_config.input_device.friendly_name,
+                initial_config.left_device.friendly_name,
+                initial_config.right_device.friendly_name,
+                initial_config.latency_profile,
+                initial_config.exclusive_mode
+            ),
+        );
         let timer_guard = HighResTimerGuard::new();
         let params = Arc::new(LiveParams::from_config(initial_config));
         let capture_tel = Arc::new(WorkerTelemetry::new());
@@ -491,12 +544,19 @@ impl StereoEngine {
                             Ok(ev) => match ev {
                                 SystemAudioEvent::SystemSuspend => {
                                     log::info!("System entering sleep: pausing audio streams");
+                                    diag::log_event("POWER", "SystemSuspend received: pausing audio streams");
                                     params_c.suspended.store(true, Ordering::Release);
                                     params_c.hotplug_epoch.fetch_add(1, Ordering::Release);
                                 }
                                 SystemAudioEvent::SystemResume => {
                                     log::info!("System resumed from sleep: triggering auto-recovery");
+                                    diag::log_event(
+                                        "POWER",
+                                        "SystemResume received: resetting tier/headroom and recovering",
+                                    );
                                     params_c.suspended.store(false, Ordering::Release);
+                                    params_c.reset_output_mode_tier();
+                                    params_c.reset_adaptive_headroom();
                                     params_c.hotplug_epoch.fetch_add(1, Ordering::Release);
                                     dev_ver.fetch_add(1, Ordering::Release);
                                 }
@@ -584,6 +644,7 @@ impl StereoEngine {
     pub fn set_running(&self, running: bool) {
         if !running {
             self.params.reset_output_mode_tier();
+            self.params.reset_adaptive_headroom();
         }
         self.params.running.store(running, Ordering::Release);
     }
@@ -625,6 +686,7 @@ impl StereoEngine {
 
     /// Reset underrun and auto-recovery counters back to zero (convenient after stress testing).
     pub fn reset_counters(&self) {
+        self.params.reset_adaptive_headroom();
         self.left_tel.underruns.store(0, Ordering::Relaxed);
         self.left_tel.recoveries.store(0, Ordering::Relaxed);
         self.left_tel.phase_snaps.store(0, Ordering::Relaxed);
@@ -802,6 +864,13 @@ fn capture_worker_loop(
             continue;
         }
 
+        diag::log_event(
+            "CAPTURE",
+            format!(
+                "Capture stream opened: {} ({:?}, {} Hz, event_driven={})",
+                info.friendly_name, mode, sr, stream.event_driven
+            ),
+        );
         tel.clear_error();
         tel.set_state(WorkerState::Streaming);
         // Hold capture_origin at 0.0 during the ~50 ms warmup window so both L & R outputs lock
@@ -816,6 +885,8 @@ fn capture_worker_loop(
         let mut origin_published = false;
         let mut origin_published_qpc = 0.0_f64;
         let mut last_cap_qpc = 0.0_f64;
+        let mut cap_health = CaptureHealthTracker::new(qpc_now_seconds());
+        let mut origin_tracker = CaptureOriginTracker::new();
 
         // Inner real-time capture loop (zero heap allocations!)
         loop {
@@ -827,12 +898,25 @@ fn capture_worker_loop(
                 break;
             }
 
+            let mut timed_out = false;
             if stream.event_driven {
                 let wait_res = unsafe { WaitForSingleObject(stream.event_handle, 40) };
                 if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
+                    diag::log_event(
+                        "CAPTURE",
+                        format!("Capture wait aborted (0x{:X})", wait_res.0),
+                    );
                     break;
                 }
-                stream.pump_keepalive_silence();
+                timed_out = wait_res == WAIT_TIMEOUT;
+                if let Err(e) = stream.pump_keepalive_silence() {
+                    log::warn!("Capture keep-alive failed: {e}; auto-recovering...");
+                    diag::log_event("CAPTURE", &e);
+                    tel.set_error(e);
+                    tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                    tel.set_state(WorkerState::Recovering);
+                    break;
+                }
             } else {
                 thread::sleep(Duration::from_millis(3));
             }
@@ -1008,7 +1092,8 @@ fn capture_worker_loop(
                         4.0
                     };
                     let origin_alpha = 1.0 - (-cap_dt / origin_tau).exp();
-                    update_capture_origin_alpha(
+                    let prev_origin = params.capture_origin.load();
+                    let snapped = origin_tracker.update(
                         &params.capture_origin,
                         batch_master_n,
                         sr,
@@ -1016,11 +1101,41 @@ fn capture_worker_loop(
                         origin_alpha,
                         batch_had_discontinuity,
                     );
+                    if snapped && prev_origin != 0.0 {
+                        let new_origin = params.capture_origin.load();
+                        diag::log_event(
+                            "CAPTURE",
+                            format!(
+                                "capture_origin snapped {:+.2} ms (discont={}, batch={}f, max_pkt={}f)",
+                                (new_origin - prev_origin) * 1000.0,
+                                batch_had_discontinuity,
+                                batch_frames,
+                                max_pkt_frames
+                            ),
+                        );
+                    }
+                }
+            }
+
+            if fatal_err.is_none() {
+                let health_now = if batch_frames > 0 {
+                    last_cap_qpc
+                } else {
+                    qpc_now_seconds()
+                };
+                if let Some(reason) =
+                    cap_health.observe(health_now, stream.event_driven, timed_out, batch_frames)
+                {
+                    fatal_err = Some(reason.to_string());
                 }
             }
 
             if let Some(err) = fatal_err {
                 log::warn!("Capture stream interrupted: {err}; auto-recovering...");
+                diag::log_event(
+                    "CAPTURE",
+                    format!("Capture stream interrupted: {err}; auto-recovering"),
+                );
                 tel.set_error(err);
                 tel.recoveries.fetch_add(1, Ordering::Relaxed);
                 tel.set_state(WorkerState::Recovering);
@@ -1327,6 +1442,175 @@ impl CapturePeriodTracker {
     }
 }
 
+struct CaptureHealthTracker {
+    last_data_qpc: f64,
+    polling_trap_streak: u32,
+    empty_streak: u32,
+}
+
+impl CaptureHealthTracker {
+    fn new(start_qpc: f64) -> Self {
+        Self {
+            last_data_qpc: start_qpc,
+            polling_trap_streak: 0,
+            empty_streak: 0,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now_qpc: f64,
+        event_driven: bool,
+        timed_out: bool,
+        batch_frames: usize,
+    ) -> Option<&'static str> {
+        if batch_frames > 0 {
+            self.last_data_qpc = now_qpc;
+            self.empty_streak = 0;
+            if event_driven && timed_out {
+                self.polling_trap_streak = self.polling_trap_streak.saturating_add(1);
+                if self.polling_trap_streak >= 3 {
+                    return Some("擷取事件中斷逾時 (掉入 40ms 輪詢)");
+                }
+            } else {
+                self.polling_trap_streak = 0;
+            }
+            None
+        } else {
+            self.empty_streak = self.empty_streak.saturating_add(1);
+            if event_driven && !timed_out {
+                self.polling_trap_streak = 0;
+            }
+            let min_empty = if event_driven { 3 } else { 10 };
+            if self.empty_streak >= min_empty && (now_qpc - self.last_data_qpc) >= 0.400 {
+                return Some("擷取串流長時間無音訊封包");
+            }
+            None
+        }
+    }
+}
+
+struct CaptureOriginTracker {
+    shift_streak: u32,
+    shift_sign: i8,
+}
+
+impl CaptureOriginTracker {
+    fn new() -> Self {
+        Self {
+            shift_streak: 0,
+            shift_sign: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        origin_atomic: &AtomicF64,
+        master_samples: u64,
+        sr: u32,
+        now_qpc: f64,
+        alpha: f64,
+        is_discontinuity: bool,
+    ) -> bool {
+        let inst = now_qpc - (master_samples as f64) / (sr.max(1) as f64);
+        let prev = origin_atomic.load();
+        let diff = inst - prev;
+        let delta = diff.abs();
+        if prev == 0.0 || delta > 0.040 || (is_discontinuity && delta > 0.012) {
+            origin_atomic.store(inst);
+            self.shift_streak = 0;
+            self.shift_sign = 0;
+            return true;
+        }
+        if delta > 0.009 {
+            let sign = if diff > 0.0 { 1 } else { -1 };
+            if sign == self.shift_sign {
+                self.shift_streak = self.shift_streak.saturating_add(1);
+            } else {
+                self.shift_sign = sign;
+                self.shift_streak = 1;
+            }
+            if self.shift_streak >= 3 {
+                origin_atomic.store(inst);
+                self.shift_streak = 0;
+                self.shift_sign = 0;
+                return true;
+            }
+        } else {
+            self.shift_streak = 0;
+            self.shift_sign = 0;
+        }
+        origin_atomic.store(prev + alpha * diff);
+        false
+    }
+}
+
+struct AdaptiveHeadroomTracker {
+    headroom_ms: f32,
+    last_starve_qpc: f64,
+    prev_incident_qpc: f64,
+    last_decay_qpc: f64,
+}
+
+impl AdaptiveHeadroomTracker {
+    const STEP_MS: f32 = 3.0;
+    const MAX_HEADROOM_MS: f32 = 9.0;
+    const COALESCE_SEC: f64 = 0.5;
+    const ESCALATE_WINDOW_SEC: f64 = 120.0;
+    const DECAY_QUIET_SEC: f64 = 300.0;
+
+    fn new() -> Self {
+        Self {
+            headroom_ms: 0.0,
+            last_starve_qpc: 0.0,
+            prev_incident_qpc: 0.0,
+            last_decay_qpc: 0.0,
+        }
+    }
+
+    fn reset(&mut self) -> f32 {
+        self.headroom_ms = 0.0;
+        self.last_starve_qpc = 0.0;
+        self.prev_incident_qpc = 0.0;
+        self.last_decay_qpc = 0.0;
+        0.0
+    }
+
+    fn record_starve(&mut self, now_qpc: f64) -> Option<f32> {
+        if self.last_starve_qpc > 0.0 && (now_qpc - self.last_starve_qpc) <= Self::COALESCE_SEC {
+            return None;
+        }
+        self.last_starve_qpc = now_qpc;
+        self.last_decay_qpc = now_qpc;
+        if self.prev_incident_qpc > 0.0
+            && (now_qpc - self.prev_incident_qpc) <= Self::ESCALATE_WINDOW_SEC
+        {
+            self.prev_incident_qpc = 0.0;
+            let next = (self.headroom_ms + Self::STEP_MS).min(Self::MAX_HEADROOM_MS);
+            if (next - self.headroom_ms).abs() > 0.01 {
+                self.headroom_ms = next;
+                return Some(next);
+            }
+        } else {
+            self.prev_incident_qpc = now_qpc;
+        }
+        None
+    }
+
+    fn maybe_decay(&mut self, now_qpc: f64) -> Option<f32> {
+        if self.headroom_ms <= 0.0 {
+            return None;
+        }
+        let quiet_since = self.last_decay_qpc.max(self.last_starve_qpc);
+        if quiet_since > 0.0 && (now_qpc - quiet_since) >= Self::DECAY_QUIET_SEC {
+            self.headroom_ms = (self.headroom_ms - 1.0).max(0.0);
+            self.last_decay_qpc = now_qpc;
+            return Some(self.headroom_ms);
+        }
+        None
+    }
+}
+
 fn update_capture_origin(origin_atomic: &AtomicF64, master_samples: u64, sr: u32, now_qpc: f64) {
     update_capture_origin_alpha(origin_atomic, master_samples, sr, now_qpc, 0.002, false);
 }
@@ -1512,7 +1796,7 @@ fn output_worker_loop(
             stream.period_frames,
             stream.buffer_frames,
             out_sr,
-        );
+        ) + (params.adaptive_headroom_ms.load() as f64);
         let shared_target_ms = publish_and_sync_target_ms(&params, side, my_target_ms);
         let target_in_frames = (in_sr as f64) * shared_target_ms * 0.001;
 
@@ -1620,6 +1904,10 @@ fn output_worker_loop(
         let mut exclusive_dma_reset = false;
         let mut exclusive_dma_counts_storm = false;
         let mut excl_baseline_published = false;
+        let mut last_overrun_count = ring.overrun_count();
+        let mut last_overrun_log_qpc = 0.0_f64;
+        let mut last_starve_log_qpc = 0.0_f64;
+        let mut last_decay_check_qpc = 0.0_f64;
 
         // Inner real-time render loop (ZERO heap allocations, ZERO mutexes!)
         loop {
@@ -1639,18 +1927,22 @@ fn output_worker_loop(
             }
             if stream.exclusive_active && wait_res == WAIT_TIMEOUT {
                 if synced {
-                    log::warn!(
-                        "{:?} Exclusive event timed out during streaming (80 ms OS/EAC hitch); rebuilding stream cleanly...",
+                    let msg = format!(
+                        "{:?} Exclusive event timed out during streaming (80 ms OS/EAC hitch); rebuilding stream cleanly",
                         side
                     );
+                    log::warn!("{msg}");
+                    diag::log_event("RENDER", &msg);
                     tel.set_error("系統卡頓導致獨佔中斷逾時，自動重建串流以恢復相位...");
                     exclusive_dma_reset = true;
                     exclusive_dma_counts_storm = true;
                 } else {
-                    log::warn!(
-                        "{:?} Exclusive event timed out before stream synced (driver not signaling); rebuilding...",
+                    let msg = format!(
+                        "{:?} Exclusive event timed out before stream synced (driver not signaling); rebuilding",
                         side
                     );
+                    log::warn!("{msg}");
+                    diag::log_event("RENDER", &msg);
                     tel.set_error("獨佔硬體中斷未啟動，自動重建串流中...");
                     exclusive_health_fault = true;
                 }
@@ -1690,7 +1982,7 @@ fn output_worker_loop(
                 stream.period_frames,
                 stream.buffer_frames,
                 out_sr,
-            );
+            ) + (params.adaptive_headroom_ms.load() as f64);
             let shared_target_ms = publish_and_sync_target_ms(&params, side, my_target_ms);
             if cur_profile != active_profile
                 || (shared_target_ms - tel.target_ms.load()).abs() > 0.01
@@ -1749,6 +2041,44 @@ fn output_worker_loop(
                         if ready_for_sync {
                             if let Some(my_base) = excl_clock.baseline_queued_sec() {
                                 let buf_sec = (stream.buffer_frames as f64) / (out_sr.max(1) as f64);
+                                match evaluate_exclusive_baseline(
+                                    my_base,
+                                    buf_sec,
+                                    startup_phase_retries,
+                                ) {
+                                    LowBaselineAction::Ok => {}
+                                    LowBaselineAction::Retry => {
+                                        let msg = format!(
+                                            "{:?} Exclusive baseline too low ({:.2} ms / {:.2} ms); rebuilding cleanly (retry {}/3)",
+                                            side,
+                                            my_base * 1000.0,
+                                            buf_sec * 1000.0,
+                                            startup_phase_retries + 1
+                                        );
+                                        log::warn!("{msg}");
+                                        diag::log_event("CLOCK", &msg);
+                                        startup_phase_retries += 1;
+                                        exclusive_dma_reset = true;
+                                        tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                                        tel.set_state(WorkerState::Recovering);
+                                        break;
+                                    }
+                                    LowBaselineAction::Escalate => {
+                                        let msg = format!(
+                                            "{:?} Exclusive baseline stayed too low ({:.2} ms / {:.2} ms); escalating health fault",
+                                            side,
+                                            my_base * 1000.0,
+                                            buf_sec * 1000.0
+                                        );
+                                        log::warn!("{msg}");
+                                        diag::log_event("CLOCK", &msg);
+                                        tel.set_error("獨佔硬體啟動基準線異常，自動重建串流中...");
+                                        exclusive_health_fault = true;
+                                        tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                                        tel.set_state(WorkerState::Recovering);
+                                        break;
+                                    }
+                                }
                                 // Continuously cross-check identical-hardware peer baseline (not just once
                                 // at startup!) so even simultaneous L/R restarts or multi-stall EAC launches
                                 // can never lock L & R onto 1-period-offset baselines (-0.2 ms vs +4.8 ms).
@@ -1758,12 +2088,14 @@ fn output_worker_loop(
                                     buf_sec,
                                     startup_phase_retries,
                                 ) {
-                                    log::warn!(
-                                        "{:?} Exclusive baseline ({:.2} ms) lagged 1 period behind identical peer; rebuilding cleanly (retry {}/3)...",
+                                    let msg = format!(
+                                        "{:?} Exclusive baseline ({:.2} ms) lagged 1 period behind identical peer; rebuilding cleanly (retry {}/3)",
                                         side,
                                         my_base * 1000.0,
                                         startup_phase_retries + 1
                                     );
+                                    log::warn!("{msg}");
+                                    diag::log_event("CLOCK", &msg);
                                     startup_phase_retries += 1;
                                     exclusive_dma_reset = true;
                                     tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -1776,6 +2108,16 @@ fn output_worker_loop(
                                     }
                                     publish_excl_baseline(&params, side, stream_key, my_base);
                                     excl_baseline_published = true;
+                                    diag::log_event(
+                                        "CLOCK",
+                                        format!(
+                                            "{:?} Exclusive baseline locked: {:.2} ms (buf={:.2} ms, sr={} Hz)",
+                                            side,
+                                            my_base * 1000.0,
+                                            buf_sec * 1000.0,
+                                            out_sr
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -1785,6 +2127,14 @@ fn output_worker_loop(
                         log::warn!(
                             "{:?} Exclusive hardware discontinuity ({reason}); cleanly resetting stream to restore exact L/R phase...",
                             side
+                        );
+                        diag::log_event(
+                            "CLOCK",
+                            format!(
+                                "{:?} HardwareDiscontinuity: {reason} | {}",
+                                side,
+                                excl_clock.diag_summary()
+                            ),
                         );
                         tel.set_error(format!("{reason}，自動重建串流以恢復精準相位..."));
                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -1860,6 +2210,43 @@ fn output_worker_loop(
                         break;
                     }
                     excl_clock.record_submitted(frames_to_write as u64);
+                    if stream.exclusive_active {
+                        if let Some(actual_sr) =
+                            watchdog.observe_exclusive_write(now, frames_to_write as u64)
+                        {
+                            let msg = format!(
+                                "{:?} Exclusive hardware cadence slipped during Syncing ({:.0} Hz vs expected {} Hz); auto-recovering",
+                                side, actual_sr, out_sr
+                            );
+                            log::warn!("{msg}");
+                            diag::log_event("WATCHDOG", &msg);
+                            tel.set_error(format!(
+                                "獨佔硬體節拍異常 ({:.0} Hz)，自動重建串流中...",
+                                actual_sr
+                            ));
+                            tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                            tel.set_state(WorkerState::Recovering);
+                            exclusive_health_fault = true;
+                            break;
+                        }
+                    }
+                    let cur_overruns = ring.overrun_count();
+                    if cur_overruns != last_overrun_count || avail_ring > (in_sr as usize) / 2 {
+                        ring.clear_consumer();
+                        stage_pos = 0;
+                        stage_len = 0;
+                        last_overrun_count = ring.overrun_count();
+                        if now - last_overrun_log_qpc >= 2.0 {
+                            last_overrun_log_qpc = now;
+                            diag::log_event(
+                                "SYNC",
+                                format!(
+                                    "{:?} cleared stale ring during Syncing (avail_ring={}f, overruns={})",
+                                    side, avail_ring, last_overrun_count
+                                ),
+                            );
+                        }
+                    }
                     tel.buffer_ms
                         .store(cur_lat_frames * 1000.0 / (in_sr as f64));
                     continue;
@@ -2062,7 +2449,30 @@ fn output_worker_loop(
                 }
                 out_slice[generated..].fill(0.0);
                 if fade.state() == FadeState::Active && ring.is_producer_active() {
-                    tel.underruns.fetch_add(1, Ordering::Relaxed);
+                    let new_und = tel.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !force_starve_now {
+                        if let Some(new_hr) = params.record_real_starve(now) {
+                            diag::log_event(
+                                "SYNC",
+                                format!(
+                                    "Adaptive headroom increased to +{new_hr:.1} ms after recurring underruns"
+                                ),
+                            );
+                        }
+                        if now - last_starve_log_qpc >= 5.0 {
+                            last_starve_log_qpc = now;
+                            diag::log_event(
+                                "UNDERRUN",
+                                format!(
+                                    "{:?} underrun #{new_und} (avail_ring={}f, target={:.1}ms, headroom=+{:.1}ms)",
+                                    side,
+                                    avail_ring,
+                                    shared_target_ms,
+                                    params.adaptive_headroom_ms.load()
+                                ),
+                            );
+                        }
+                    }
                 }
                 // Preserve learned crystal drift (`soft_reset`), re-enter Syncing cleanly.
                 // Note: `fade.snap_silent()` runs right AFTER writing this smoothly ramped buffer!
@@ -2164,12 +2574,12 @@ fn output_worker_loop(
                 if let Some(actual_sr) =
                     watchdog.observe_exclusive_write(now, frames_to_write as u64)
                 {
-                    log::warn!(
-                        "{:?} Exclusive hardware cadence slipped ({:.0} Hz vs expected {} Hz); auto-recovering...",
-                        side,
-                        actual_sr,
-                        out_sr
+                    let msg = format!(
+                        "{:?} Exclusive hardware cadence slipped ({:.0} Hz vs expected {} Hz); auto-recovering",
+                        side, actual_sr, out_sr
                     );
+                    log::warn!("{msg}");
+                    diag::log_event("WATCHDOG", &msg);
                     tel.set_error(format!(
                         "獨佔硬體節拍異常 ({:.0} Hz)，自動重建串流中...",
                         actual_sr
@@ -2178,6 +2588,16 @@ fn output_worker_loop(
                     tel.set_state(WorkerState::Recovering);
                     exclusive_health_fault = true;
                     break;
+                }
+            }
+
+            if now - last_decay_check_qpc >= 5.0 {
+                last_decay_check_qpc = now;
+                if let Some(new_hr) = params.maybe_decay_adaptive_headroom(now) {
+                    diag::log_event(
+                        "SYNC",
+                        format!("Adaptive headroom decayed to +{new_hr:.1} ms after quiet period"),
+                    );
                 }
             }
 
@@ -2208,12 +2628,12 @@ fn output_worker_loop(
             exclusive_dma_counts_storm && dma_reset_storm.record_reset(now_exit);
         if severe_escalate || dma_storm_escalate {
             params.downgrade_output_mode_tier(OutputModeTier::SharedLowLatency);
-            log::warn!(
+            let msg = format!(
                 "{:?} Exclusive mode hit repeated instability (severe={}, dma_storm={}); engaging coordinated Low-Latency Shared fallback for both L & R",
-                side,
-                severe_escalate,
-                dma_storm_escalate
+                side, severe_escalate, dma_storm_escalate
             );
+            log::warn!("{msg}");
+            diag::log_event("MODE", &msg);
             tel.set_error("獨佔模式反覆時序異常，已同步將左右聲道安全切換至共用低延遲模式");
         }
 
@@ -2302,6 +2722,24 @@ fn peer_excl_baseline(params: &LiveParams, side: StereoSide, my_key: u64) -> Opt
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowBaselineAction {
+    Ok,
+    Retry,
+    Escalate,
+}
+
+#[inline]
+fn evaluate_exclusive_baseline(my_base: f64, buf_sec: f64, retries_used: u32) -> LowBaselineAction {
+    if my_base >= buf_sec * 0.15 {
+        LowBaselineAction::Ok
+    } else if retries_used < 3 {
+        LowBaselineAction::Retry
+    } else {
+        LowBaselineAction::Escalate
+    }
+}
+
 #[inline]
 fn should_retry_for_peer_baseline(
     my_base: f64,
@@ -2358,6 +2796,10 @@ struct ExclusiveClockTracker {
 
     prev_played_sec: f64,
     has_prev_played: bool,
+    saw_pre_dma_tick: bool,
+    last_played_sec: f64,
+    last_submitted_sec: f64,
+    last_queued_sec: f64,
     slip_streak: u32,
     clock_jump_streak: u32,
     stale_clock_streak: u32,
@@ -2393,6 +2835,10 @@ impl ExclusiveClockTracker {
             calibrated: false,
             prev_played_sec: 0.0,
             has_prev_played: false,
+            saw_pre_dma_tick: false,
+            last_played_sec: 0.0,
+            last_submitted_sec: 0.0,
+            last_queued_sec: 0.0,
             slip_streak: 0,
             clock_jump_streak: 0,
             stale_clock_streak: 0,
@@ -2412,6 +2858,18 @@ impl ExclusiveClockTracker {
         } else {
             None
         }
+    }
+
+    fn diag_summary(&self) -> String {
+        format!(
+            "played={:.3}s prev={:.3}s sub={:.3}s q={:.2}ms base={:.2}ms pre_dma={}",
+            self.last_played_sec,
+            self.prev_played_sec,
+            self.last_submitted_sec,
+            self.last_queued_sec * 1000.0,
+            self.baseline_queued_sec * 1000.0,
+            self.saw_pre_dma_tick
+        )
     }
 
     fn observe(&mut self, now: f64, dt: f64, hw_pos: Option<(f64, f64)>) -> ExclusiveClockSample {
@@ -2490,6 +2948,10 @@ impl ExclusiveClockTracker {
 
         // Wait for DMA position to start ticking before anchoring hw_origin (avoids pre-DMA Start() bias)
         if !self.hw_origin_initialized && played_sec <= 1e-6 {
+            self.prev_played_sec = played_sec;
+            self.has_prev_played = true;
+            self.saw_pre_dma_tick = true;
+            self.last_played_sec = played_sec;
             self.stale_clock_streak = self.stale_clock_streak.saturating_add(1);
             if self.stale_clock_streak >= 8 {
                 return ExclusiveClockSample::HardwareDiscontinuity("硬體時鐘未啟動");
@@ -2521,6 +2983,9 @@ impl ExclusiveClockTracker {
         let inst_origin = qpc_sec - played_sec;
         let submitted_sec = (self.total_submitted_frames as f64) / self.out_sr;
         let queued_sec = submitted_sec - played_sec;
+        self.last_played_sec = played_sec;
+        self.last_submitted_sec = submitted_sec;
+        self.last_queued_sec = queued_sec;
 
         if !self.calibrated {
             if queued_sec < -0.0015 || queued_sec > self.buf_sec * 3.5 {
@@ -2556,7 +3021,13 @@ impl ExclusiveClockTracker {
                 self.calib_max = next_max;
             }
             if self.calib_count >= 3 {
-                self.baseline_queued_sec = self.calib_sum / (self.calib_count as f64);
+                let candidate_base = self.calib_sum / (self.calib_count as f64);
+                if self.saw_pre_dma_tick && candidate_base < self.buf_sec * 0.30 {
+                    return ExclusiveClockSample::HardwareDiscontinuity(
+                        "啟動基準線偏低（獨佔漏拍）",
+                    );
+                }
+                self.baseline_queued_sec = candidate_base;
                 self.calibrated = true;
             } else if self.calib_attempts >= 12 {
                 return ExclusiveClockSample::HardwareDiscontinuity("啟動時序不穩定");
@@ -3694,5 +4165,180 @@ mod tests {
             max_err_ms < 0.01,
             "Preserving crystal drift integral across fast DMA reset must hold <0.01 ms error, got {max_err_ms:.4} ms"
         );
+    }
+
+    #[test]
+    fn capture_health_tracker_detects_40ms_polling_trap_and_frozen_stream() {
+        let mut trk = CaptureHealthTracker::new(10.0);
+
+        // 2 consecutive 40 ms timeouts with frames -> not yet tripped; clean wakeup resets streak
+        assert_eq!(trk.observe(10.040, true, true, 480), None);
+        assert_eq!(trk.observe(10.080, true, true, 480), None);
+        assert_eq!(trk.observe(10.090, true, false, 480), None);
+
+        // 3 consecutive 40 ms timeouts with frames -> trips polling trap
+        assert_eq!(trk.observe(10.130, true, true, 480), None);
+        assert_eq!(trk.observe(10.170, true, true, 480), None);
+        assert_eq!(
+            trk.observe(10.210, true, true, 480),
+            Some("擷取事件中斷逾時 (掉入 40ms 輪詢)")
+        );
+
+        // Frozen stream: single 500 ms empty wakeup must NOT trip; 3 consecutive >= 0.4s trips
+        let mut frozen = CaptureHealthTracker::new(20.0);
+        assert_eq!(frozen.observe(20.500, true, true, 0), None);
+        assert_eq!(frozen.observe(20.540, true, true, 0), None);
+        assert_eq!(
+            frozen.observe(20.580, true, true, 0),
+            Some("擷取串流長時間無音訊封包")
+        );
+    }
+
+    #[test]
+    fn capture_origin_tracker_snaps_on_sustained_10_to_39ms_drop_and_ignores_single_jitter() {
+        let origin = AtomicF64::new(0.0);
+        let mut trk = CaptureOriginTracker::new();
+
+        // Startup anchor: master_samples=480 @ 48 kHz, now=10.000 -> origin = 9.990
+        assert!(trk.update(&origin, 480, 48_000, 10.000, 0.002, false));
+        assert!((origin.load() - 9.990).abs() < 1e-6);
+
+        // Single +18 ms jitter spike (no discontinuity) followed by clean packet -> stays smooth
+        assert!(!trk.update(&origin, 960, 48_000, 10.028, 0.002, false));
+        assert!((origin.load() - 9.990).abs() < 0.001);
+        assert!(!trk.update(&origin, 1440, 48_000, 10.020, 0.002, false));
+
+        // 3 consecutive packets shifted by +18 ms without DATA_DISCONTINUITY -> snaps on #3
+        assert!(!trk.update(&origin, 1920, 48_000, 10.048, 0.002, false));
+        assert!(!trk.update(&origin, 2400, 48_000, 10.058, 0.002, false));
+        assert!(trk.update(&origin, 2880, 48_000, 10.068, 0.002, false));
+        assert!((origin.load() - 10.008).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exclusive_clock_tracker_catches_first_callback_miss_after_pre_dma_tick() {
+        let mut trk = ExclusiveClockTracker::new(240, 48_000, true, 240);
+        let t0 = 100.0_f64;
+
+        // Callback #0: pre-DMA tick (played_sec = 0.0, submitted = 5.0 ms)
+        assert!(matches!(
+            trk.observe(t0 + 0.0001, 0.0005, Some((0.0, t0 + 0.0001))),
+            ExclusiveClockSample::Locked {
+                ready_for_sync: false,
+                ..
+            }
+        ));
+        trk.record_submitted(240); // submitted = 10.0 ms
+
+        // Callback #1 wakes 1 period late (played_sec = 10.2 ms -> queued = -0.2 ms)
+        let r1 = trk.observe(t0 + 0.0102, 0.0101, Some((0.0102, t0 + 0.0102)));
+        assert!(
+            matches!(r1, ExclusiveClockSample::HardwareDiscontinuity(_)),
+            "1-period miss right after pre-DMA Callback #0 must fault immediately, got {r1:?}"
+        );
+    }
+
+    #[test]
+    fn exclusive_clock_tracker_rejects_low_baseline_after_pre_dma_tick() {
+        let mut trk = ExclusiveClockTracker::new(240, 48_000, true, 240);
+        let t0 = 120.0_f64;
+
+        // Callback #0: pre-DMA tick (sets saw_pre_dma_tick = true)
+        assert!(matches!(
+            trk.observe(t0 + 0.0001, 0.0005, Some((0.0, t0 + 0.0001))),
+            ExclusiveClockSample::Locked {
+                ready_for_sync: false,
+                ..
+            }
+        ));
+        trk.record_submitted(240); // submitted = 10.0 ms
+
+        // Callbacks #1..#3 pass single-step delta check (9.0 ms <= 9.25 ms) yet stabilize at
+        // queued = +1.0 ms (< 0.30 * 5.0 ms = 1.5 ms) -> low-baseline guard rejects!
+        let mut fault = None;
+        for k in 1..=3u64 {
+            let played = (k as f64) * 0.005 + 0.0040;
+            let res = trk.observe(t0 + played, 0.005, Some((played, t0 + played)));
+            if let ExclusiveClockSample::HardwareDiscontinuity(reason) = res {
+                fault = Some(reason);
+                break;
+            }
+            trk.record_submitted(240);
+        }
+        assert_eq!(fault, Some("啟動基準線偏低（獨佔漏拍）"));
+    }
+
+    #[test]
+    fn evaluate_exclusive_baseline_retries_then_escalates_on_simultaneous_negative_lock() {
+        assert_eq!(
+            evaluate_exclusive_baseline(-0.0002, 0.005, 0),
+            LowBaselineAction::Retry
+        );
+        assert_eq!(
+            evaluate_exclusive_baseline(-0.0002, 0.005, 1),
+            LowBaselineAction::Retry
+        );
+        assert_eq!(
+            evaluate_exclusive_baseline(-0.0002, 0.005, 2),
+            LowBaselineAction::Retry
+        );
+        assert_eq!(
+            evaluate_exclusive_baseline(-0.0002, 0.005, 3),
+            LowBaselineAction::Escalate
+        );
+        assert_eq!(
+            evaluate_exclusive_baseline(0.0048, 0.005, 0),
+            LowBaselineAction::Ok
+        );
+    }
+
+    #[test]
+    fn watchdog_does_not_false_trip_when_fed_during_syncing() {
+        let mut wd = StreamHealthWatchdog::new(48_000.0);
+        let mut t = 5.0_f64;
+        // 4 seconds (800 callbacks) alternating Syncing silent writes and Streaming writes @ 5 ms
+        for i in 0..800 {
+            let _is_syncing = (i / 20) % 2 == 0;
+            assert!(
+                wd.observe_exclusive_write(t, 240).is_none(),
+                "Feeding watchdog during Syncing at exact 5 ms cadence must never false-trip (i={i})"
+            );
+            t += 0.005;
+        }
+    }
+
+    #[test]
+    fn adaptive_headroom_coalesces_lr_starves_escalates_and_decays() {
+        let mut ah = AdaptiveHeadroomTracker::new();
+
+        // Simultaneous L + R starves 2 ms apart coalesce as 1 incident
+        assert_eq!(ah.record_starve(10.000), None);
+        assert_eq!(ah.record_starve(10.002), None);
+
+        // 2nd distinct starve within 120 s bumps to +3.0 ms
+        assert_eq!(ah.record_starve(30.0), Some(3.0));
+
+        // 3rd starts a new pair, 4th bumps to +6.0 ms
+        assert_eq!(ah.record_starve(50.0), None);
+        assert_eq!(ah.record_starve(70.0), Some(6.0));
+
+        // 5th starts a new pair, 6th bumps to +9.0 ms (cap)
+        assert_eq!(ah.record_starve(90.0), None);
+        assert_eq!(ah.record_starve(110.0), Some(9.0));
+
+        // Further starves remain capped at 9.0 ms
+        assert_eq!(ah.record_starve(130.0), None);
+        assert_eq!(ah.record_starve(150.0), None);
+
+        // Too soon to decay (< 300 s)
+        assert_eq!(ah.maybe_decay(449.0), None);
+        // After 300 s quiet -> decays 1.0 ms per step back to 0.0 ms
+        assert_eq!(ah.maybe_decay(450.0), Some(8.0));
+        let mut t = 450.0;
+        for expected in [7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0] {
+            t += 300.0;
+            assert_eq!(ah.maybe_decay(t), Some(expected));
+        }
+        assert_eq!(ah.maybe_decay(t + 300.0), None);
     }
 }

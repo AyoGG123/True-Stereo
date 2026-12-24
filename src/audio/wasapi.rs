@@ -923,20 +923,25 @@ pub struct WasapiCaptureStream {
 impl WasapiCaptureStream {
     /// Pump silent frames into the loopback keep-alive render stream so the Windows audio engine
     /// never pauses loopback callbacks during silence or video pauses.
-    pub fn pump_keepalive_silence(&self) {
+    pub fn pump_keepalive_silence(&self) -> Result<(), String> {
         if let Some((ref ka_client, ref ka_render, ka_buf_frames)) = self.loopback_keepalive {
             unsafe {
-                if let Ok(padding) = ka_client.GetCurrentPadding() {
-                    let avail = ka_buf_frames.saturating_sub(padding);
-                    if avail > 0 {
-                        if ka_render.GetBuffer(avail).is_ok() {
-                            // AUDCLNT_BUFFERFLAGS_SILENT = 2
-                            let _ = ka_render.ReleaseBuffer(avail, 2);
-                        }
-                    }
+                let padding = ka_client
+                    .GetCurrentPadding()
+                    .map_err(|e| format!("Keep-alive GetCurrentPadding 失敗 ({e})"))?;
+                let avail = ka_buf_frames.saturating_sub(padding);
+                if avail > 0 {
+                    let _ptr = ka_render
+                        .GetBuffer(avail)
+                        .map_err(|e| format!("Keep-alive GetBuffer 失敗 ({e})"))?;
+                    // AUDCLNT_BUFFERFLAGS_SILENT = 2
+                    ka_render
+                        .ReleaseBuffer(avail, 2)
+                        .map_err(|e| format!("Keep-alive ReleaseBuffer 失敗 ({e})"))?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -976,6 +981,7 @@ pub fn open_capture_stream(
         let event_handle = CreateEventW(None, false, false, None)
             .map_err(|e| format!("CreateEventW failed: {e}"))?;
 
+        let mut active_client = client;
         let mut event_driven = false;
         let mut loopback_keepalive = None;
 
@@ -993,8 +999,14 @@ pub fn open_capture_stream(
                         && min_p > 0
                     {
                         c3.InitializeSharedAudioStream(flags, min_p, mix_ptr, None)
-                            .or_else(|_| {
-                                client.Initialize(
+                            .or_else(|e| {
+                                log::info!(
+                                    "Capture IAudioClient3 min period ({min_p}) unavailable ({e}); re-activating fresh client for standard shared mode"
+                                );
+                                if let Ok(fresh) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                                    active_client = fresh;
+                                }
+                                active_client.Initialize(
                                     AUDCLNT_SHAREMODE_SHARED,
                                     flags,
                                     0,
@@ -1004,12 +1016,26 @@ pub fn open_capture_stream(
                                 )
                             })
                     } else {
-                        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix_ptr, None)
+                        active_client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            flags,
+                            0,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
                     }
                 } else {
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix_ptr, None)
+                    active_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags,
+                        0,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
                 };
-                if res.is_ok() && client.SetEventHandle(event_handle).is_ok() {
+                if res.is_ok() && active_client.SetEventHandle(event_handle).is_ok() {
                     event_driven = true;
                 }
                 res
@@ -1018,7 +1044,7 @@ pub fn open_capture_stream(
                 // Windows WASAPI Loopback streams do not support AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 // reliably across Windows 10/11 builds. Instead, initialize loopback cleanly and
                 // drive event-driven wakeups from an attached silent keep-alive render client!
-                let res = client.Initialize(
+                let res = active_client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_LOOPBACK,
                     400_000, // 40 ms shared capture ring
@@ -1029,7 +1055,8 @@ pub fn open_capture_stream(
 
                 if res.is_ok() {
                     if let Ok(ka_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                        let ka_init = if let Ok(ka_c3) = ka_client.cast::<IAudioClient3>() {
+                        let mut active_ka_client = ka_client;
+                        let ka_init = if let Ok(ka_c3) = active_ka_client.cast::<IAudioClient3>() {
                             let mut def_p = 0u32;
                             let mut fund_p = 0u32;
                             let mut min_p = 0u32;
@@ -1052,8 +1079,16 @@ pub fn open_capture_stream(
                                         mix_ptr,
                                         None,
                                     )
-                                    .or_else(|_| {
-                                        ka_client.Initialize(
+                                    .or_else(|e| {
+                                        log::info!(
+                                            "Keep-alive IAudioClient3 min period ({min_p}) unavailable ({e}); re-activating fresh client"
+                                        );
+                                        if let Ok(fresh) =
+                                            device.Activate::<IAudioClient>(CLSCTX_ALL, None)
+                                        {
+                                            active_ka_client = fresh;
+                                        }
+                                        active_ka_client.Initialize(
                                             AUDCLNT_SHAREMODE_SHARED,
                                             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                             0,
@@ -1063,7 +1098,7 @@ pub fn open_capture_stream(
                                         )
                                     })
                             } else {
-                                ka_client.Initialize(
+                                active_ka_client.Initialize(
                                     AUDCLNT_SHAREMODE_SHARED,
                                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                     0,
@@ -1073,7 +1108,7 @@ pub fn open_capture_stream(
                                 )
                             }
                         } else {
-                            ka_client.Initialize(
+                            active_ka_client.Initialize(
                                 AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                 0,
@@ -1083,16 +1118,20 @@ pub fn open_capture_stream(
                             )
                         };
 
-                        if ka_init.is_ok() && ka_client.SetEventHandle(event_handle).is_ok() {
-                            if let (Ok(ka_render), Ok(ka_frames)) =
-                                (ka_client.GetService::<IAudioRenderClient>(), ka_client.GetBufferSize())
-                            {
+                        if ka_init.is_ok()
+                            && active_ka_client.SetEventHandle(event_handle).is_ok()
+                        {
+                            if let (Ok(ka_render), Ok(ka_frames)) = (
+                                active_ka_client.GetService::<IAudioRenderClient>(),
+                                active_ka_client.GetBufferSize(),
+                            ) {
                                 if ka_render.GetBuffer(ka_frames).is_ok() {
                                     let _ = ka_render.ReleaseBuffer(ka_frames, 2);
                                 }
-                                if ka_client.Start().is_ok() {
+                                if active_ka_client.Start().is_ok() {
                                     event_driven = true;
-                                    loopback_keepalive = Some((ka_client, ka_render, ka_frames));
+                                    loopback_keepalive =
+                                        Some((active_ka_client, ka_render, ka_frames));
                                 }
                             }
                         }
@@ -1116,7 +1155,7 @@ pub fn open_capture_stream(
             return Err(format!("Capture IAudioClient::Initialize failed: {e}"));
         }
 
-        let capture_client: IAudioCaptureClient = match client.GetService() {
+        let capture_client: IAudioCaptureClient = match active_client.GetService() {
             Ok(c) => c,
             Err(e) => {
                 let _ = CloseHandle(event_handle);
@@ -1125,7 +1164,7 @@ pub fn open_capture_stream(
         };
 
         Ok(WasapiCaptureStream {
-            client,
+            client: active_client,
             capture_client,
             event_handle,
             format,

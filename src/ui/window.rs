@@ -934,6 +934,32 @@ impl eframe::App for TrueStereoApp {
                                     self.engine.reset_counters();
                                     self.set_toast("已將左右欠載與自癒計數歸零");
                                 }
+
+                                if ui
+                                    .button("開啟診斷紀錄")
+                                    .on_hover_text("開啟 events.log 所在資料夾，方便排查隔夜自癒／欠載原因。")
+                                    .clicked()
+                                {
+                                    match crate::audio::diag::log_dir() {
+                                        Some(dir) => {
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            match std::process::Command::new("explorer")
+                                                .arg(&dir)
+                                                .spawn()
+                                            {
+                                                Ok(_) => self.set_toast(format!(
+                                                    "已開啟診斷紀錄資料夾：{}",
+                                                    dir.display()
+                                                )),
+                                                Err(e) => self.set_toast(format!(
+                                                    "無法開啟資料夾 ({e})：{}",
+                                                    dir.display()
+                                                )),
+                                            }
+                                        }
+                                        None => self.set_toast("無法取得診斷紀錄資料夾路徑"),
+                                    }
+                                }
                             });
 
                             ui.add_space(4.0);

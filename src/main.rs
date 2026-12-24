@@ -24,6 +24,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    crate::audio::diag::log_event(
+        "APP",
+        format!("True Stereo v{} started", env!("CARGO_PKG_VERSION")),
+    );
+
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
     let (rgba, width, height) = generate_app_icon_rgba();

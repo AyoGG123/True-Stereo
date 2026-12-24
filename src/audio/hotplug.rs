@@ -12,9 +12,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_POWERBROADCAST, WNDCLASSW,
+    PostQuitMessage, RegisterClassW, TranslateMessage, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_CLOSE, WM_POWERBROADCAST, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 #[derive(Debug, Clone)]
@@ -146,7 +146,8 @@ impl HotplugMonitor {
 
                 *POWER_EVENT_TX.lock() = Some(tx_clone);
 
-                // Message-only window for WM_POWERBROADCAST sleep/wake events
+                // Invisible top-level window (never in Taskbar/Alt-Tab) so WM_POWERBROADCAST
+                // broadcast sleep/wake notifications are actually delivered by Windows.
                 unsafe {
                     let hinstance = GetModuleHandleW(None).unwrap_or_default();
                     let class_name = w!("TrueStereoPowerMonitor");
@@ -159,15 +160,15 @@ impl HotplugMonitor {
                     let _ = RegisterClassW(&wc);
 
                     let hwnd = CreateWindowExW(
-                        WINDOW_EX_STYLE(0),
+                        WS_EX_TOOLWINDOW,
                         class_name,
                         w!("TrueStereoPowerMonitor"),
-                        WINDOW_STYLE(0),
+                        WS_OVERLAPPED,
                         0,
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        None,
                         None,
                         hinstance,
                         None,

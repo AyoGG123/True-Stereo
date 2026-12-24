@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 pub mod asrc;
 #[allow(dead_code)]
+pub mod diag;
+#[allow(dead_code)]
 pub mod dsp;
 #[allow(dead_code)]
 pub mod engine;

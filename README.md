@@ -10,7 +10,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/AyoGG123/True-Stereo?label=Download&color=38BDF8)](https://github.com/AyoGG123/True-Stereo/releases/latest)
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-27%20Passed-22C55E)](#給開發者自己編譯與跑測試)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-60%20Passed-22C55E)](#給開發者自己編譯與跑測試)
 [![Co-Authored](https://img.shields.io/badge/Co--authored%20with-Gemini%204%20Neon-8B5CF6)](https://github.com/AyoGG123/True-Stereo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg)](LICENSE)
 
@@ -36,8 +36,8 @@
 
 | 常見痛點 | 一般虛擬混音台 / 腳本工具 | True Stereo |
 | :--- | :--- | :--- |
-| **聽久了變平淡／左右不同步** | 過往混音軟體只各自顧自己的緩衝區，忽略兩顆獨立喇叭的硬體喚醒時差與驅動內部緩衝 → 只要錯開 1~5 ms 就會產生**聲學梳狀濾波**，聲音瞬間變小聲、三頻發虛且一直卡住 | **全域絕對時鐘端到端相位鎖定** + **AVX2 向量化 32-tap Kaiser ASRC** + **12 ms 等功率 Crossfade 瞬移校正**，左右永遠鎖死在同一微秒軸、大卡頓後 0.02 秒內無爆音歸位 |
-| **延遲與遊戲體驗** | Shared Mode 混音器強迫鎖在 20~40+ ms 緩衝 | 支援 **WASAPI Exclusive 獨佔超低延遲模式 (3 ms 硬體週期)**，雙 USB 端到端延遲直接腰斬至 **`~20~24 ms`**（失敗自動回退共享模式） |
+| **聽久了變平淡／左右不同步** | 過往混音軟體只各自顧自己的緩衝區，忽略兩顆獨立喇叭的硬體喚醒時差與驅動內部緩衝 → 只要錯開 1~5 ms 就會產生**聲學梳狀濾波**，聲音瞬間變小聲、三頻發虛且一直卡住 | **全域絕對時鐘端到端相位鎖定** + **AVX2 向量化 32-tap Kaiser ASRC** + **動態 4–12 ms 等功率 Hann Crossfade 瞬移校正** + **類 CoreAudio 硬體時鐘錨點 DLL（`ExclusiveClockTracker`）** + **三階雙聲道管線對稱鎖定（`OutputModeTier`）**，即使遭遇遊戲反作弊（EAC）等瞬時系統卡頓也能自動重建硬體串流並零偏置歸位 |
+| **延遲與遊戲體驗** | Shared Mode 混音器強迫鎖在 20~40+ ms 緩衝 | 支援 **WASAPI Exclusive 獨佔超低延遲模式（5 ms 硬體週期 — USB 穩定甜蜜點，避開 `usbaudio.sys` 3 ms 滑移地雷）**，雙 USB 實測端到端延遲穩鎖 **`~26 ms`（極致低延遲）／`~29 ms`（原生平衡）**，比共用模式（`~40.5–44.5 ms`）低約 15 ms，並在連續異常時左右同步安全回退共用低延遲模式 |
 | **打遊戲／記憶體吃緊時** | 音訊緩衝被系統塞去硬碟分頁檔（Page Fault）、GC 卡頓，或背景 UI 偷吃 GPU → **沙沙聲／掉幀音** | `VirtualLock` **實體記憶體鎖定** + 無 GC Rust 核心 + `HIGH_PRIORITY_CLASS` + Windows `Pro Audio` 排程 + **系統匣 0% GPU 真休眠** |
 | **拔插線／電腦休眠喚醒** | 音訊管線直接卡死，必須打開介面手動按 Refresh | **左右獨立自癒狀態機**：拔掉右邊時左邊照播不誤，線插回去自動對齊全域時鐘並平滑淡入接回 |
 | **裝置通用性** | 常挑介面或把藍牙誤切成超爛的免持通話音質 | **只要是 Windows 認得的音訊裝置都能組隊**（USB / 3.5mm / HDMI / 藍牙），自動過濾藍牙免持端點；進階面板另附 `0.1 ms` 手動延遲微調 |
@@ -82,10 +82,10 @@ flowchart LR
         Cap["事件驅動擷取執行緒\n(Direct / Keep-Alive Loopback)"] --> Split["聲道分離矩陣\n(L→L+R / R→L+R / Swap)"]
         Split --> RBL["無鎖 RingBuffer L"]
         Split --> RBR["無鎖 RingBuffer R"]
-        RBL --> ASRCL["32-tap Kaiser ASRC L\n+ PI 時鐘漂移鎖定"]
-        RBR --> ASRCR["32-tap Kaiser ASRC R\n+ PI 時鐘漂移鎖定"]
-        ASRCL --> OutL["獨立輸出執行緒 L\n(IAudioClient3 低延遲)"]
-        ASRCR --> OutR["獨立輸出執行緒 R\n(IAudioClient3 低延遲)"]
+        RBL --> ASRCL["32-tap Kaiser ASRC L\n+ dt 無關平滑 PI 時鐘鎖定"]
+        RBR --> ASRCR["32-tap Kaiser ASRC R\n+ dt 無關平滑 PI 時鐘鎖定"]
+        ASRCL --> OutL["獨立輸出執行緒 L\n(WASAPI Exclusive 5ms (IAudioClock DLL) / IAudioClient3)"]
+        ASRCR --> OutR["獨立輸出執行緒 R\n(WASAPI Exclusive 5ms (IAudioClock DLL) / IAudioClient3)"]
     end
 
     VDev --> Cap
@@ -102,8 +102,8 @@ stateDiagram-v2
     [*] --> 搜尋設備中: 啟動 / 自動比對 ID 與名稱
     搜尋設備中 --> 初始化串流: 偵測到設備上線
     初始化串流 --> 時鐘鎖定中: 開啟 WASAPI 低延遲事件串流
-    時鐘鎖定中 --> 正常運作中: 預填安全水位 + 18ms 消爆音淡入
-    正常運作中 --> 自動重連恢復中: USB 拔除 / 藍牙斷線 / 電腦休眠喚醒
+    時鐘鎖定中 --> 正常運作中: 預填安全水位 + 8ms 消爆音淡入
+    正常運作中 --> 自動重連恢復中: 硬體 DMA 漏幀 / USB 拔除 / 藍牙斷線 / 電腦休眠喚醒
     自動重連恢復中 --> 搜尋設備中: 僅釋放異常端（另一聲道持續播放不中斷）
 ```
 
@@ -123,8 +123,8 @@ stateDiagram-v2
 2. **關掉舊的混音程式**：如果原本有開 Voicemeeter 主程式，請先退出，把兩顆實體喇叭的控制權交給 True Stereo。
 3. **打開 `true-stereo.exe`**：
    - 第一次啟動會自動偵測虛擬輸入與名稱含 `LEFT` / `RIGHT` 的設備。
-   - 按一下「**對齊左右硬體音量至 100%**」，確保兩顆喇叭出力完全一致。
-   - 按一下內建的「**左右輪流校驗**」測試音，確認左耳只出左邊、右耳只出右邊。
+   - 按一下「**對齊左右硬體音量**」，確保兩顆喇叭出力完全一致（也可搭配勾選「**連動左右硬體音量**」拖曳滑桿同步微調）。
+   - 點開下方「**測試功能面板**」，可用「**左右輪流**」確認左耳只出左邊、右耳只出右邊，或用「**單聲道粉紅噪音 (相位照妖鏡)**」搭配單邊卡頓壓測按鈕檢驗相位鎖定與自動恢復表現。
 4. **關掉視窗丟背景**：按右上角 `X` 會自動縮小到右下角系統匣安靜運作，平時直接用鍵盤音量鍵或 Windows 音量滑桿控制就好！
 
 > **有線 vs 藍牙小提醒**：  
@@ -138,7 +138,7 @@ stateDiagram-v2
 環境需求：Rust (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools。
 
 ```powershell
-# 執行全部 27 項核心單元測試（含 AVX2 鏡像 ASRC、12 ms Crossfade、Exclusive 格式與雙執行緒百萬樣本壓測）
+# 執行全部 60 項核心單元測試（含 AVX2 鏡像 ASRC、dt 無關平滑 PI、動態 Crossfade、Exclusive 硬體時鐘 DLL、雙聲道對稱降級、Capture 週期防抖與百萬樣本壓測）
 cargo test
 
 # 編譯最佳化 Release 單一執行檔（輸出於 target\release\true-stereo.exe）
@@ -147,23 +147,27 @@ cargo build --release
 # CLI 診斷：列出目前 Windows 所有作用中的音訊設備與傳輸類型
 cargo run -- --list-devices
 
-# CLI 診斷：執行 4 秒實機管線探測（檢查 VirtualLock、延遲、ASRC 漂移與欠載次數）
+# CLI 診斷：預設 8 秒共用模式實機管線探測（檢查 VirtualLock、延遲、ASRC 漂移與欠載次數）
 cargo run -- --probe-engine
+
+# CLI 診斷：獨佔超低延遲 + 單邊卡頓注入壓測（支援 --inject-side left|right 與 --duration N）
+cargo run -- --probe-engine --exclusive --ultra-low --inject-stall 10,25
 ```
 
 ### 專案目錄導覽
 
 ```text
 src/
-├── main.rs               # 進入點與 CLI 診斷指令
+├── main.rs               # 進入點與 CLI 診斷指令（含 --probe-engine 壓測參數）
 ├── config.rs             # TOML 設定檔持久化與 Windows 開機自啟
 ├── audio/
-│   ├── realtime.rs       # VirtualLock 鎖定實體 RAM、無鎖 SPSC RingBuffer、MMCSS Pro Audio
-│   ├── asrc.rs           # 32-tap Kaiser 多相 Sinc 動態重取樣器 + PI 時鐘漂移鎖定
-│   ├── dsp.rs            # 聲道分離矩陣、Cosine 消爆音、平滑增益、0.1ms 分數延遲線
-│   ├── wasapi.rs         # IAudioClient3 低延遲、事件驅動 Keep-Alive Loopback、裝置分類
+│   ├── diag.rs           # 非阻塞滾動事件診斷日誌（events.log，上限 512 KB 自動輪替）
+│   ├── realtime.rs       # VirtualLock 鎖定實體 RAM、無鎖 SPSC RingBuffer、MMCSS Pro Audio、Acquire/Release 原子指標
+│   ├── asrc.rs           # 32-tap Kaiser 多相 Sinc 動態重取樣器 + dt 無關平滑 PI 時鐘漂移鎖定
+│   ├── dsp.rs            # 聲道分離矩陣、Cosine 消爆音、動態 4–12 ms Crossfade、平滑增益、0.1ms 分數延遲線
+│   ├── wasapi.rs         # WASAPI Exclusive 5 ms + OutputModeTier + IAudioClock、IAudioClient3 低延遲、Keep-Alive Loopback
 │   ├── hotplug.rs        # IMMNotificationClient 熱插拔與 WM_POWERBROADCAST 休眠監聽
-│   └── engine.rs         # 左右完全獨立的即時串流執行緒與自動恢復狀態機
+│   └── engine.rs         # 左右獨立即時串流、ExclusiveClockTracker、CapturePeriodTracker、DmaResetStormTracker / StreamHealthWatchdog
 └── ui/
     ├── tray.rs           # 原生 Win32 HWND 系統匣與右鍵選單
     └── window.rs         # egui 繁體中文控制介面與即時遙測儀表
