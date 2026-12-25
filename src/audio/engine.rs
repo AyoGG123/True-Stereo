@@ -1522,7 +1522,7 @@ impl CaptureOriginTracker {
             self.shift_sign = 0;
             return true;
         }
-        if delta > 0.009 {
+        if delta > 0.0125 {
             let sign = if diff > 0.0 { 1 } else { -1 };
             if sign == self.shift_sign {
                 self.shift_streak = self.shift_streak.saturating_add(1);
@@ -1530,7 +1530,7 @@ impl CaptureOriginTracker {
                 self.shift_sign = sign;
                 self.shift_streak = 1;
             }
-            if self.shift_streak >= 3 {
+            if self.shift_streak >= 5 {
                 origin_atomic.store(inst);
                 self.shift_streak = 0;
                 self.shift_sign = 0;
@@ -4208,10 +4208,23 @@ mod tests {
         assert!((origin.load() - 9.990).abs() < 0.001);
         assert!(!trk.update(&origin, 1440, 48_000, 10.020, 0.002, false));
 
-        // 3 consecutive packets shifted by +18 ms without DATA_DISCONTINUITY -> snaps on #3
-        assert!(!trk.update(&origin, 1920, 48_000, 10.048, 0.002, false));
-        assert!(!trk.update(&origin, 2400, 48_000, 10.058, 0.002, false));
-        assert!(trk.update(&origin, 2880, 48_000, 10.068, 0.002, false));
+        // 5 consecutive +9.5 ms 1-slot phase bounces (discont=false) must NOT snap
+        for k in 4..=8u64 {
+            let samples = k * 480;
+            let now = 9.990 + (samples as f64) / 48_000.0 + 0.0095;
+            assert!(!trk.update(&origin, samples, 48_000, now, 0.002, false));
+        }
+        assert!((origin.load() - 9.990).abs() < 0.001);
+
+        // 5 consecutive packets shifted by +18 ms without DATA_DISCONTINUITY -> snaps on #5
+        for k in 9..=12u64 {
+            let samples = k * 480;
+            let now = 9.990 + (samples as f64) / 48_000.0 + 0.018;
+            assert!(!trk.update(&origin, samples, 48_000, now, 0.002, false));
+        }
+        let samples_13 = 13 * 480;
+        let now_13 = 9.990 + (samples_13 as f64) / 48_000.0 + 0.018;
+        assert!(trk.update(&origin, samples_13, 48_000, now_13, 0.002, false));
         assert!((origin.load() - 10.008).abs() < 1e-6);
     }
 
