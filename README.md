@@ -10,7 +10,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/AyoGG123/True-Stereo?label=Download&color=38BDF8)](https://github.com/AyoGG123/True-Stereo/releases/latest)
 [![Rust](https://img.shields.io/badge/Made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](https://github.com/AyoGG123/True-Stereo)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-60%20Passed-22C55E)](#給開發者自己編譯與跑測試)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-75%20Passed-22C55E)](#給開發者自己編譯與跑測試)
 [![Co-Authored](https://img.shields.io/badge/Co--authored%20with-Gemini%204%20Neon-8B5CF6)](https://github.com/AyoGG123/True-Stereo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg)](LICENSE)
 
@@ -138,7 +138,7 @@ stateDiagram-v2
 環境需求：Rust (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools。
 
 ```powershell
-# 執行全部 60 項核心單元測試（含 AVX2 鏡像 ASRC、dt 無關平滑 PI、動態 Crossfade、Exclusive 硬體時鐘 DLL、雙聲道對稱降級、Capture 週期防抖與百萬樣本壓測）
+# 執行全部 75 項核心單元測試（含 AVX2+FMA 動態 ASRC、Catmull-Rom 分數延遲、無鎖 AtomicAdaptiveHeadroom、WASAPI 未對齊/I24、NULL PCWSTR 防護、dt 無關平滑 PI 與百萬樣本壓測）
 cargo test
 
 # 編譯最佳化 Release 單一執行檔（輸出於 target\release\true-stereo.exe）

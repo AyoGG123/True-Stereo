@@ -57,7 +57,42 @@ impl AtomicF64 {
 
 /// Cache-line padded wrapper to prevent false sharing between Producer & Consumer threads.
 #[repr(align(64))]
-struct CachePadded<T>(T);
+pub struct CachePadded<T>(pub T);
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn read_mxcsr() -> u32 {
+    let mut mxcsr: u32 = 0;
+    std::arch::asm!(
+        "stmxcsr [{}]",
+        in(reg) &mut mxcsr,
+        options(nostack, preserves_flags)
+    );
+    mxcsr
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn write_mxcsr(mxcsr: u32) {
+    std::arch::asm!(
+        "ldmxcsr [{}]",
+        in(reg) &mxcsr,
+        options(nostack, readonly, preserves_flags)
+    );
+}
+
+/// Enable x86/x86_64 MXCSR Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ) on the current thread
+/// so silent/decaying audio buffers never trigger 4x-20x subnormal CPU stalls.
+pub fn enable_denormals_zero_mode() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mxcsr = read_mxcsr();
+        // Bit 15 = FTZ (0x8000), Bit 6 = DAZ (0x0040)
+        write_mxcsr(mxcsr | 0x8040);
+    }
+}
+
+static ACTIVE_LOCKED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// High-resolution monotonic timestamp in seconds via Windows QPC.
 pub fn qpc_now_seconds() -> f64 {
@@ -91,14 +126,21 @@ pub fn ensure_working_set_quota(extra_lock_bytes: usize) -> bool {
         if !GetProcessWorkingSetSizeEx(proc, &mut min_ws, &mut max_ws, &mut flags).as_bool() {
             return false;
         }
-        // Reserve generous minimum working set so VirtualLock never fails due to small default quota.
-        let desired_min = min_ws.max(16 * 1024 * 1024) + extra_lock_bytes;
-        let desired_max = max_ws.max(desired_min + 64 * 1024 * 1024);
+        // Reserve minimum working set proportional to *actually active* locked buffers (never ratchets!)
+        // and preserve existing quota flags instead of overwriting them with 0.
+        let needed_min = (16 * 1024 * 1024usize)
+            .saturating_add(ACTIVE_LOCKED_BYTES.load(Ordering::Relaxed))
+            .saturating_add(extra_lock_bytes);
+        if min_ws >= needed_min {
+            return true;
+        }
+        let desired_min = needed_min;
+        let desired_max = max_ws.max(desired_min.saturating_add(64 * 1024 * 1024));
         SetProcessWorkingSetSizeEx(
             proc,
             desired_min,
             desired_max,
-            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(flags),
         )
         .is_ok()
     }
@@ -107,6 +149,7 @@ pub fn ensure_working_set_quota(extra_lock_bytes: usize) -> bool {
 /// RAII guard for Windows Multimedia Class Scheduler Service (`Pro Audio`, Critical priority).
 pub struct MmcssGuard {
     handle: Option<HANDLE>,
+    priority_boosted: bool,
 }
 
 impl MmcssGuard {
@@ -115,22 +158,33 @@ impl MmcssGuard {
             let mut task_index = 0u32;
             match AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) {
                 Ok(handle) if !handle.is_invalid() => {
-                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+                    let priority_boosted =
+                        AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL).is_ok();
+                    if !priority_boosted {
+                        log::warn!("MMCSS Pro Audio priority boost failed");
+                    }
                     Self {
                         handle: Some(handle),
+                        priority_boosted,
                     }
                 }
                 Err(e) => {
                     log::warn!("MMCSS Pro Audio registration failed: {e}");
-                    Self { handle: None }
+                    Self {
+                        handle: None,
+                        priority_boosted: false,
+                    }
                 }
-                _ => Self { handle: None },
+                _ => Self {
+                    handle: None,
+                    priority_boosted: false,
+                },
             }
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.handle.is_some()
+        self.handle.is_some() && self.priority_boosted
     }
 }
 
@@ -191,8 +245,17 @@ impl PinnedF32Buffer {
         unsafe {
             let raw = VirtualAlloc(None, byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             let ptr = NonNull::new(raw as *mut f32).expect("VirtualAlloc failed for audio buffer");
+            // Pre-fault every 4 KiB page during init so soft page faults never occur in RT callbacks.
+            let mut offset = 0usize;
+            let raw_bytes = raw as *mut u8;
+            while offset < byte_len {
+                std::ptr::write_volatile(raw_bytes.add(offset), 0);
+                offset += 4096;
+            }
             let locked = VirtualLock(raw, byte_len).is_ok();
-            if !locked {
+            if locked {
+                ACTIVE_LOCKED_BYTES.fetch_add(byte_len, Ordering::Relaxed);
+            } else {
                 log::warn!(
                     "VirtualLock failed for {} bytes; audio buffer remains functional but unlocked",
                     byte_len
@@ -248,6 +311,19 @@ impl Drop for PinnedF32Buffer {
         unsafe {
             let raw = self.ptr.as_ptr() as *mut c_void;
             if self.locked {
+                let mut cur = ACTIVE_LOCKED_BYTES.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_sub(self.byte_len);
+                    match ACTIVE_LOCKED_BYTES.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
                 let _ = VirtualUnlock(raw, self.byte_len);
             }
             let _ = VirtualFree(raw, 0, MEM_RELEASE);
@@ -263,6 +339,7 @@ pub struct PinnedSpscRingBuffer {
     write_pos: CachePadded<AtomicUsize>,
     read_pos: CachePadded<AtomicUsize>,
     overrun_count: CachePadded<AtomicU64>,
+    overrun_epoch: CachePadded<AtomicU64>,
     active_producer: AtomicBool,
 }
 
@@ -271,13 +348,14 @@ unsafe impl Sync for PinnedSpscRingBuffer {}
 
 impl PinnedSpscRingBuffer {
     pub fn with_min_capacity(min_samples: usize) -> Self {
-        let cap = min_samples.max(256).next_power_of_two();
+        let cap = min_samples.clamp(256, 1 << 24).next_power_of_two();
         Self {
             buf: PinnedF32Buffer::new_zeroed(cap),
             mask: cap - 1,
             write_pos: CachePadded(AtomicUsize::new(0)),
             read_pos: CachePadded(AtomicUsize::new(0)),
             overrun_count: CachePadded(AtomicU64::new(0)),
+            overrun_epoch: CachePadded(AtomicU64::new(0)),
             active_producer: AtomicBool::new(false),
         }
     }
@@ -311,12 +389,18 @@ impl PinnedSpscRingBuffer {
         self.active_producer.load(Ordering::Acquire)
     }
 
-    /// Number of samples currently buffered and ready to read.
+    /// Number of samples currently buffered and ready to read (safe under concurrent observer).
     #[inline]
     pub fn available_read(&self) -> usize {
-        let w = self.write_pos.0.load(Ordering::Acquire);
+        // Load read_pos BEFORE write_pos so concurrent consumer advancement can never wrap below 0.
         let r = self.read_pos.0.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+        let w = self.write_pos.0.load(Ordering::Acquire);
+        let diff = w.wrapping_sub(r);
+        if diff > self.capacity() {
+            0
+        } else {
+            diff
+        }
     }
 
     /// Monotonic total samples ever written by the producer.
@@ -339,7 +423,19 @@ impl PinnedSpscRingBuffer {
 
     #[inline]
     pub fn overrun_count(&self) -> u64 {
-        self.overrun_count.0.load(Ordering::Relaxed)
+        self.overrun_count.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn overrun_epoch(&self) -> u64 {
+        self.overrun_epoch.0.load(Ordering::Acquire)
+    }
+
+    /// Producer-only: publish after `ring_offset` has been updated on an overrun so consumers
+    /// never pair pre-overrun samples with a post-overrun timestamp offset.
+    #[inline]
+    pub fn mark_overrun_committed(&self) {
+        self.overrun_epoch.0.fetch_add(1, Ordering::Release);
     }
 
     /// Producer-only: push a slice of mono samples. Returns how many were actually written.
@@ -351,7 +447,7 @@ impl PinnedSpscRingBuffer {
         let free = self.capacity().saturating_sub(used);
         let to_write = samples.len().min(free);
         if to_write < samples.len() {
-            self.overrun_count.0.fetch_add(1, Ordering::Relaxed);
+            self.overrun_count.0.fetch_add(1, Ordering::Release);
         }
         if to_write == 0 {
             return 0;
@@ -545,5 +641,76 @@ mod tests {
 
         producer.join().expect("producer thread panicked");
         assert_eq!(rb.available_read(), 0);
+    }
+
+    #[test]
+    fn enable_denormals_zero_sets_ftz_daz_and_quota_does_not_ratchet() {
+        enable_denormals_zero_mode();
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            assert_eq!(read_mxcsr() & 0x8040, 0x8040);
+        }
+
+        // Repeated alloc/drop cycles must not ratchet working-set quota unboundedly
+        // (measure Win32 min_ws directly so parallel unit tests never interfere with ACTIVE_LOCKED_BYTES)
+        let get_min_ws = || unsafe {
+            let mut min_ws = 0usize;
+            let mut max_ws = 0usize;
+            let mut flags = 0u32;
+            let _ = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min_ws, &mut max_ws, &mut flags);
+            min_ws
+        };
+        let warm = PinnedF32Buffer::new_zeroed(4096);
+        drop(warm);
+        let min_ws_before = get_min_ws();
+        for _ in 0..50 {
+            let buf = PinnedF32Buffer::new_zeroed(4096);
+            assert_eq!(buf.as_slice()[0], 0.0);
+            drop(buf);
+        }
+        let min_ws_after = get_min_ws();
+        assert_eq!(
+            min_ws_before, min_ws_after,
+            "Working set minimum quota ratcheted across alloc/drop ({min_ws_before} -> {min_ws_after})"
+        );
+
+        // Clamped huge capacity must not overflow to 0 in release
+        let rb = PinnedSpscRingBuffer::with_min_capacity(256);
+        assert_eq!(rb.available_read(), 0);
+        rb.mark_overrun_committed();
+        assert_eq!(rb.overrun_epoch(), 1);
+    }
+
+    #[test]
+    fn spsc_available_read_never_underflows_concurrently() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+
+        let rb = Arc::new(PinnedSpscRingBuffer::with_min_capacity(512));
+        let done = Arc::new(AtomicBool::new(false));
+        let rb_p = Arc::clone(&rb);
+        let d_p = Arc::clone(&done);
+        let p = thread::spawn(move || {
+            let chunk = [1.0_f32; 64];
+            for _ in 0..10_000 {
+                let _ = rb_p.push_slice(&chunk);
+            }
+            d_p.store(true, Ordering::Release);
+        });
+        let rb_c = Arc::clone(&rb);
+        let d_c = Arc::clone(&done);
+        let c = thread::spawn(move || {
+            let mut out = [0.0_f32; 64];
+            while !d_c.load(Ordering::Acquire) || rb_c.available_read() > 0 {
+                let _ = rb_c.pop_slice(&mut out);
+            }
+        });
+        while !done.load(Ordering::Acquire) {
+            let avail = rb.available_read();
+            assert!(avail <= rb.capacity(), "available_read underflowed: {avail}");
+        }
+        p.join().unwrap();
+        c.join().unwrap();
     }
 }

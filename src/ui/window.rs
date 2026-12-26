@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_HIDE};
 
 const COLOR_BG_CARD: Color32 = Color32::from_rgb(24, 29, 39);
 const COLOR_BORDER: Color32 = Color32::from_rgb(48, 58, 76);
@@ -41,9 +41,10 @@ pub struct TrueStereoApp {
     stress_target_side: StereoSide,
 
     status_toast: Option<(String, Instant)>,
+    config_dirty_since: Option<Instant>,
     allow_quit: Arc<AtomicBool>,
     hwnd_raw: isize,
-    start_hidden_pending: bool,
+    start_hidden_frames: u8,
 }
 
 impl TrueStereoApp {
@@ -60,6 +61,10 @@ impl TrueStereoApp {
             .unwrap_or(0);
 
         let mut config = AppConfig::load();
+        if config.start_with_windows {
+            // Keep Registry autostart path fresh if executable was moved
+            let _ = set_windows_autostart(true);
+        }
         let render_devices = list_active_devices(DeviceFlow::Render, config.hide_bluetooth_hfp)
             .unwrap_or_default();
         let capture_devices = list_active_devices(DeviceFlow::Capture, config.hide_bluetooth_hfp)
@@ -93,7 +98,11 @@ impl TrueStereoApp {
         let right_hw_vol = right_vol_cache.get(&config.right_device.endpoint_id);
 
         Self {
-            start_hidden_pending: start_minimized_arg || config.start_minimized,
+            start_hidden_frames: if start_minimized_arg || config.start_minimized {
+                2
+            } else {
+                0
+            },
             config,
             engine,
             tray,
@@ -108,6 +117,7 @@ impl TrueStereoApp {
             link_hw_volume: true,
             stress_target_side: StereoSide::Right,
             status_toast: None,
+            config_dirty_since: None,
             allow_quit,
             hwnd_raw,
         }
@@ -122,10 +132,29 @@ impl TrueStereoApp {
                 .unwrap_or_default();
     }
 
+    fn sync_config_live(&mut self) {
+        self.engine.params.apply_config(&self.config);
+        self.config_dirty_since = Some(Instant::now());
+    }
+
     fn sync_config_and_save(&mut self) {
         self.engine.params.apply_config(&self.config);
+        self.config_dirty_since = None;
         if let Err(e) = self.config.save() {
             self.set_toast(format!("儲存設定失敗: {e}"));
+        }
+    }
+
+    fn flush_config_if_due(&mut self, force: bool) {
+        let should_save = match self.config_dirty_since {
+            Some(ts) => force || ts.elapsed() >= Duration::from_millis(400),
+            None => false,
+        };
+        if should_save {
+            self.config_dirty_since = None;
+            if let Err(e) = self.config.save() {
+                self.set_toast(format!("儲存設定失敗: {e}"));
+            }
         }
     }
 
@@ -157,11 +186,11 @@ impl TrueStereoApp {
                     });
                 }
                 TrayCommand::ToggleSwapLr => {
-                    // Sync config with the already-flipped atomic param and persist
+                    // Already persisted in tray background thread; keep UI state synced
                     self.config.swap_lr = self.engine.params.swap_lr.load(Ordering::Relaxed);
-                    let _ = self.config.save();
                 }
                 TrayCommand::Quit => {
+                    self.flush_config_if_due(true);
                     self.allow_quit.store(true, Ordering::Release);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -169,7 +198,9 @@ impl TrueStereoApp {
         }
     }
 
-    fn hide_to_tray(&self, ctx: &egui::Context) {
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.engine.set_test_tone(TestToneMode::Off);
+        self.flush_config_if_due(true);
         if self.hwnd_raw != 0 {
             unsafe {
                 let _ = ShowWindow(HWND(self.hwnd_raw as *mut _), SW_HIDE);
@@ -183,19 +214,27 @@ impl TrueStereoApp {
         if self.hwnd_raw == 0 {
             return true;
         }
-        unsafe { IsWindowVisible(HWND(self.hwnd_raw as *mut _)).as_bool() }
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+        }
     }
 }
 
 impl eframe::App for TrueStereoApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_config_if_due(true);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.start_hidden_pending {
-            self.start_hidden_pending = false;
+        if self.start_hidden_frames > 0 {
+            self.start_hidden_frames -= 1;
             self.hide_to_tray(ctx);
             return;
         }
 
         self.handle_tray_commands(ctx);
+        self.flush_config_if_due(false);
 
         // Minimize to system tray on window X click (so audio keeps running silently!)
         if ctx.input(|i| i.viewport().close_requested())
@@ -207,8 +246,7 @@ impl eframe::App for TrueStereoApp {
             return;
         }
 
-        // True 0%-GPU / 0%-UI-CPU sleep while minimized to the Windows system tray!
-        // Tray callbacks explicitly call `restore_win32_window` + `request_repaint()` to wake us instantly.
+        // True 0%-GPU / 0%-UI-CPU sleep while minimized to tray OR taskbar!
         if !self.is_window_visible() {
             return;
         }
@@ -230,10 +268,11 @@ impl eframe::App for TrueStereoApp {
             self.right_hw_vol = self.right_vol_cache.get(&self.config.right_device.endpoint_id);
         }
 
-        // Smooth 20 FPS telemetry & VU meter updates ONLY while window is visible
+        // Smooth 20 FPS telemetry & VU meter updates ONLY while window is visible and unminimized
         ctx.request_repaint_after(Duration::from_millis(50));
 
         let mut config_changed = false;
+        let mut slider_changed = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
@@ -314,10 +353,28 @@ impl eframe::App for TrueStereoApp {
                             )
                             .clicked()
                         {
+                            if running {
+                                self.engine.set_test_tone(TestToneMode::Off);
+                            }
                             self.engine.set_running(!running);
                         }
                     });
                 });
+
+                if self.engine.test_tone() != TestToneMode::Off {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("⚠ 目前正在輸出內建測試訊號（已覆蓋系統音訊）")
+                                .size(12.0)
+                                .strong()
+                                .color(COLOR_WARN),
+                        );
+                        if ui.button("立即關閉測試音").clicked() {
+                            self.engine.set_test_tone(TestToneMode::Off);
+                        }
+                    });
+                }
 
                 ui.add_space(12.0);
 
@@ -468,37 +525,57 @@ impl eframe::App for TrueStereoApp {
                         }
                     });
 
-                    // Apply live hardware endpoint volume changes (via cached COM handles + optional L/R link!)
+                    // Apply live hardware endpoint volume changes (only update cached UI value on Ok!)
                     if let Some((scalar, muted)) = left_vol_req {
-                        let _ = self.left_vol_cache.set(
+                        match self.left_vol_cache.set(
                             &self.config.left_device.endpoint_id,
                             scalar,
                             muted,
-                        );
-                        self.left_hw_vol = Some((scalar, muted));
+                        ) {
+                            Ok(()) => self.left_hw_vol = Some((scalar, muted)),
+                            Err(e) => {
+                                self.set_toast(format!("左聲道音量設定失敗: {e}"));
+                                self.left_hw_vol = self.left_vol_cache.get(&self.config.left_device.endpoint_id);
+                            }
+                        }
                         if self.link_hw_volume {
-                            let _ = self.right_vol_cache.set(
+                            match self.right_vol_cache.set(
                                 &self.config.right_device.endpoint_id,
                                 scalar,
                                 muted,
-                            );
-                            self.right_hw_vol = Some((scalar, muted));
+                            ) {
+                                Ok(()) => self.right_hw_vol = Some((scalar, muted)),
+                                Err(e) => {
+                                    self.set_toast(format!("右聲道音量設定失敗: {e}"));
+                                    self.right_hw_vol = self.right_vol_cache.get(&self.config.right_device.endpoint_id);
+                                }
+                            }
                         }
                         self.last_vol_poll = Instant::now();
                     } else if let Some((scalar, muted)) = right_vol_req {
-                        let _ = self.right_vol_cache.set(
+                        match self.right_vol_cache.set(
                             &self.config.right_device.endpoint_id,
                             scalar,
                             muted,
-                        );
-                        self.right_hw_vol = Some((scalar, muted));
+                        ) {
+                            Ok(()) => self.right_hw_vol = Some((scalar, muted)),
+                            Err(e) => {
+                                self.set_toast(format!("右聲道音量設定失敗: {e}"));
+                                self.right_hw_vol = self.right_vol_cache.get(&self.config.right_device.endpoint_id);
+                            }
+                        }
                         if self.link_hw_volume {
-                            let _ = self.left_vol_cache.set(
+                            match self.left_vol_cache.set(
                                 &self.config.left_device.endpoint_id,
                                 scalar,
                                 muted,
-                            );
-                            self.left_hw_vol = Some((scalar, muted));
+                            ) {
+                                Ok(()) => self.left_hw_vol = Some((scalar, muted)),
+                                Err(e) => {
+                                    self.set_toast(format!("左聲道音量設定失敗: {e}"));
+                                    self.left_hw_vol = self.left_vol_cache.get(&self.config.left_device.endpoint_id);
+                                }
+                            }
                         }
                         self.last_vol_poll = Instant::now();
                     }
@@ -537,8 +614,12 @@ impl eframe::App for TrueStereoApp {
                                         target,
                                         false,
                                     );
-                                    self.left_hw_vol = Some((target, false));
-                                    self.right_hw_vol = Some((target, false));
+                                    if r1.is_ok() {
+                                        self.left_hw_vol = Some((target, false));
+                                    }
+                                    if r2.is_ok() {
+                                        self.right_hw_vol = Some((target, false));
+                                    }
                                     self.last_vol_poll = Instant::now();
                                     if r1.is_ok() && r2.is_ok() {
                                         self.set_toast(format!(
@@ -679,7 +760,7 @@ impl eframe::App for TrueStereoApp {
                                         )
                                         .changed()
                                     {
-                                        config_changed = true;
+                                        slider_changed = true;
                                     }
                                     if ui.button("歸零").clicked() {
                                         self.config.left_delay_ms = 0.0;
@@ -699,7 +780,7 @@ impl eframe::App for TrueStereoApp {
                                         )
                                         .changed()
                                     {
-                                        config_changed = true;
+                                        slider_changed = true;
                                     }
                                     if ui.button("歸零").clicked() {
                                         self.config.right_delay_ms = 0.0;
@@ -719,7 +800,7 @@ impl eframe::App for TrueStereoApp {
                                         )
                                         .changed()
                                     {
-                                        config_changed = true;
+                                        slider_changed = true;
                                     }
                                     if ui.button("0 dB").clicked() {
                                         self.config.master_trim_db = 0.0;
@@ -739,7 +820,7 @@ impl eframe::App for TrueStereoApp {
                                             )
                                             .changed()
                                         {
-                                            config_changed = true;
+                                            slider_changed = true;
                                         }
                                         if ui
                                             .add(
@@ -751,7 +832,7 @@ impl eframe::App for TrueStereoApp {
                                             )
                                             .changed()
                                         {
-                                            config_changed = true;
+                                            slider_changed = true;
                                         }
                                     });
                                     if ui.button("重設").clicked() {
@@ -982,6 +1063,8 @@ impl eframe::App for TrueStereoApp {
 
         if config_changed {
             self.sync_config_and_save();
+        } else if slider_changed {
+            self.sync_config_live();
         }
     }
 }

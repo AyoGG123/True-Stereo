@@ -2,13 +2,13 @@ use crate::audio::realtime::PinnedF32Buffer;
 use crate::config::ChannelMapMode;
 use std::f32::consts::PI;
 
-/// Convert decibels to linear amplitude gain (values <= -90 dB map cleanly to 0.0).
+/// Convert decibels to linear amplitude gain (values <= -90 dB or non-finite map cleanly to 0.0).
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
-    if db <= -90.0 {
+    if !db.is_finite() || db <= -90.0 {
         0.0
     } else {
-        10.0_f32.powf(db / 20.0)
+        10.0_f32.powf(db.clamp(-90.0, 24.0) / 20.0)
     }
 }
 
@@ -20,23 +20,48 @@ pub struct SmoothGain {
 
 impl SmoothGain {
     pub fn new(sample_rate: f64, time_constant_ms: f64, initial: f64) -> Self {
-        let tau_samples = (sample_rate * time_constant_ms * 0.001).max(1.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8_000.0)
+        } else {
+            48_000.0
+        };
+        let tc = if time_constant_ms.is_finite() {
+            time_constant_ms.max(0.01)
+        } else {
+            8.0
+        };
+        let tau_samples = (sr * tc * 0.001).max(1.0);
         let coeff = (-1.0 / tau_samples).exp();
+        let init = if initial.is_finite() {
+            initial.clamp(0.0, 16.0)
+        } else {
+            1.0
+        };
         Self {
-            current: initial,
+            current: init,
             coeff,
         }
     }
 
     #[inline]
     pub fn next(&mut self, target: f64) -> f32 {
-        self.current = target + self.coeff * (self.current - target);
+        let t = if target.is_finite() {
+            target.clamp(0.0, 16.0)
+        } else {
+            self.current
+        };
+        self.current = t + self.coeff * (self.current - t);
+        if (self.current - t).abs() < 1e-12 {
+            self.current = t;
+        }
         self.current as f32
     }
 
     #[inline]
     pub fn snap(&mut self, value: f64) {
-        self.current = value;
+        if value.is_finite() {
+            self.current = value.clamp(0.0, 16.0);
+        }
     }
 }
 
@@ -147,7 +172,13 @@ pub struct FractionalDelayLine {
 
 impl FractionalDelayLine {
     pub fn new(sample_rate: u32, max_delay_ms: f32) -> Self {
-        let max_delay_samples = (sample_rate as f64 * max_delay_ms as f64 * 0.001).ceil();
+        let safe_sr = sample_rate.max(8_000) as f64;
+        let safe_ms = if max_delay_ms.is_finite() {
+            max_delay_ms.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
+        let max_delay_samples = (safe_sr * safe_ms as f64 * 0.001).ceil();
         let cap = ((max_delay_samples as usize) + 64).next_power_of_two();
         Self {
             buf: PinnedF32Buffer::new_zeroed(cap),
@@ -173,17 +204,40 @@ impl FractionalDelayLine {
         self.write_idx = 0;
     }
 
+    /// Clear stale buffered samples after starve/overflow re-sync while preserving active delay
+    /// so the output never emits pre-starve clicks or incurs a multi-second pitch-warp slew.
+    pub fn clear_keeping_delay(&mut self) {
+        self.buf.as_mut_slice().fill(0.0);
+        self.write_idx = 0;
+    }
+
+    /// Immediately initialize the delay tap (used on stream open so non-zero delay never slews).
+    pub fn set_delay_immediate(&mut self, delay_samples: f64) {
+        if delay_samples.is_finite() {
+            self.current_delay_samples = delay_samples.clamp(0.0, self.max_delay_samples);
+        }
+    }
+
     #[inline]
     pub fn process(&mut self, input: f32, target_delay_samples: f64) -> f32 {
-        let target = target_delay_samples.clamp(0.0, self.max_delay_samples);
+        let safe_in = if input.is_finite() && input.abs() >= 1e-30 {
+            input
+        } else {
+            0.0
+        };
+        let target = if target_delay_samples.is_finite() {
+            target_delay_samples.clamp(0.0, self.max_delay_samples)
+        } else {
+            self.current_delay_samples
+        };
         let diff = target - self.current_delay_samples;
         if diff.abs() < 1e-4 && target < 1e-4 {
             // Fast path for wired/USB devices with 0.0 ms delay
             let idx = self.write_idx & self.mask;
-            self.buf.as_mut_slice()[idx] = input;
+            self.buf.as_mut_slice()[idx] = safe_in;
             self.write_idx = self.write_idx.wrapping_add(1);
             self.current_delay_samples = 0.0;
-            return input;
+            return safe_in;
         }
 
         if diff.abs() <= self.slew_per_sample {
@@ -193,18 +247,39 @@ impl FractionalDelayLine {
         }
 
         let w = self.write_idx & self.mask;
-        self.buf.as_mut_slice()[w] = input;
+        self.buf.as_mut_slice()[w] = safe_in;
 
         let d_floor = self.current_delay_samples.floor() as usize;
         let frac = (self.current_delay_samples - d_floor as f64) as f32;
+        let s = self.buf.as_slice();
         let idx0 = self.write_idx.wrapping_sub(d_floor) & self.mask;
         let idx1 = self.write_idx.wrapping_sub(d_floor + 1) & self.mask;
 
-        let s = self.buf.as_slice();
-        let y = s[idx0] + frac * (s[idx1] - s[idx0]);
+        let y = if d_floor == 0 {
+            // Avoid reading future slot when integer delay is 0
+            s[idx0] + frac * (s[idx1] - s[idx0])
+        } else {
+            // 4-point Catmull-Rom cubic Hermite interpolation preserves crisp HF response
+            let idx_m1 = self.write_idx.wrapping_sub(d_floor - 1) & self.mask;
+            let idx2 = self.write_idx.wrapping_sub(d_floor + 2) & self.mask;
+            let pm1 = s[idx_m1];
+            let p0 = s[idx0];
+            let p1 = s[idx1];
+            let p2 = s[idx2];
+            p0 + 0.5
+                * frac
+                * (p1 - pm1
+                    + frac
+                        * (2.0 * pm1 - 5.0 * p0 + 4.0 * p1 - p2
+                            + frac * (3.0 * (p0 - p1) + p2 - pm1)))
+        };
 
         self.write_idx = self.write_idx.wrapping_add(1);
-        y
+        if y.is_finite() && y.abs() >= 1e-30 {
+            y
+        } else {
+            0.0
+        }
     }
 }
 
@@ -261,7 +336,9 @@ pub fn write_channel_frame(
 /// Soft limiter preventing digital clipping when positive gain trim (+dB) is applied.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
-    if x.abs() <= 0.98 {
+    if !x.is_finite() || x.abs() < 1e-30 {
+        0.0
+    } else if x.abs() <= 0.98 {
         x
     } else {
         x.signum() * (0.98 + 0.02 * ((x.abs() - 0.98) / 0.02).tanh())
@@ -277,24 +354,34 @@ pub fn soft_clip(x: f32) -> f32 {
 pub struct PhaseCrossfader {
     old_tail: PinnedF32Buffer,
     pos: usize,
-    len: usize,
+    active_len: usize,
     active: bool,
 }
 
 impl PhaseCrossfader {
     pub fn new(sample_rate: u32, crossfade_ms: f32) -> Self {
-        let len = ((sample_rate as f32 * crossfade_ms * 0.001).round() as usize).clamp(64, 2048);
+        let safe_sr = sample_rate.max(8_000) as f32;
+        let safe_ms = if crossfade_ms.is_finite() {
+            crossfade_ms.clamp(1.0, 50.0)
+        } else {
+            12.0
+        };
+        let len = ((safe_sr * safe_ms * 0.001).round() as usize).clamp(64, 2048);
         Self {
             old_tail: PinnedF32Buffer::new_zeroed(len),
             pos: 0,
-            len,
+            active_len: len,
             active: false,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        if self.active {
+            self.active_len
+        } else {
+            self.old_tail.len()
+        }
     }
 
     #[inline]
@@ -315,9 +402,9 @@ impl PhaseCrossfader {
         }
     }
 
-    /// Writable slice to populate with `len()` samples from the pre-jump timeline.
+    /// Writable slice to populate with up to `capacity()` samples from the pre-jump timeline.
     pub fn tail_buf_mut(&mut self) -> &mut [f32] {
-        &mut self.old_tail.as_mut_slice()[..self.len]
+        self.old_tail.as_mut_slice()
     }
 
     /// Writable slice of custom length `n` (clamped to pinned capacity) for dynamic-length crossfades.
@@ -330,7 +417,7 @@ impl PhaseCrossfader {
     pub fn start(&mut self, valid_len: usize) {
         let clamped = valid_len.min(self.old_tail.len());
         if clamped >= 16 {
-            self.len = clamped;
+            self.active_len = clamped;
             self.pos = 0;
             self.active = true;
         } else {
@@ -345,19 +432,34 @@ impl PhaseCrossfader {
 
     #[inline]
     pub fn process(&mut self, new_sample: f32) -> f32 {
+        let safe_new = if new_sample.is_finite() && new_sample.abs() >= 1e-30 {
+            new_sample
+        } else {
+            0.0
+        };
         if !self.active {
-            return new_sample;
+            return safe_new;
         }
-        let t = (self.pos as f32) / (self.len as f32);
+        let t = (self.pos as f32) / (self.active_len as f32);
         let w_new = 0.5 * (1.0 - (PI * t).cos());
         let w_old = 1.0 - w_new;
-        let old_s = self.old_tail.as_slice()[self.pos];
+        let raw_old = self.old_tail.as_slice()[self.pos];
+        let safe_old = if raw_old.is_finite() && raw_old.abs() >= 1e-30 {
+            raw_old
+        } else {
+            0.0
+        };
         self.pos += 1;
-        if self.pos >= self.len {
+        if self.pos >= self.active_len {
             self.active = false;
             self.pos = 0;
         }
-        old_s * w_old + new_sample * w_new
+        let out = safe_old * w_old + safe_new * w_new;
+        if out.is_finite() && out.abs() >= 1e-30 {
+            out
+        } else {
+            0.0
+        }
     }
 }
 
@@ -416,18 +518,41 @@ mod tests {
     #[test]
     fn delay_line_fractional_interpolation_and_slew_no_click() {
         let mut dl = FractionalDelayLine::new(48_000, 50.0);
-        // Settle to fractional 10.5 samples
+        // Settle to fractional 10.5 samples (4-point Catmull-Rom cubic Hermite)
         for _ in 0..1000 {
             dl.process(0.0, 10.5);
         }
         dl.process(1.0, 10.5);
-        for _ in 0..9 {
+        for _ in 0..8 {
             assert_eq!(dl.process(0.0, 10.5), 0.0);
         }
+        let s9 = dl.process(0.0, 10.5);
         let s10 = dl.process(0.0, 10.5);
         let s11 = dl.process(0.0, 10.5);
-        assert!((s10 - 0.5).abs() < 1e-4, "expected 0.5 at 10.5 tap, got {s10}");
-        assert!((s11 - 0.5).abs() < 1e-4, "expected 0.5 at 11.5 tap, got {s11}");
+        let s12 = dl.process(0.0, 10.5);
+        assert!((s9 - (-0.0625)).abs() < 1e-4, "expected -0.0625 at 9.5 tap, got {s9}");
+        assert!((s10 - 0.5625).abs() < 1e-4, "expected 0.5625 at 10.5 tap, got {s10}");
+        assert!((s11 - 0.5625).abs() < 1e-4, "expected 0.5625 at 11.5 tap, got {s11}");
+        assert!((s12 - (-0.0625)).abs() < 1e-4, "expected -0.0625 at 12.5 tap, got {s12}");
+
+        // 16 kHz response @ 0.5 sample delay: Catmull-Rom yields -3.25 dB (vs linear -6.02 dB)
+        let mut dl_hf = FractionalDelayLine::new(48_000, 50.0);
+        dl_hf.set_delay_immediate(10.5);
+        let mut peak_in = 0.0_f32;
+        let mut peak_out = 0.0_f32;
+        for i in 0..400 {
+            let x = (2.0 * PI * 16_000.0 * (i as f32) / 48_000.0).sin();
+            let y = dl_hf.process(x, 10.5);
+            if i >= 100 {
+                peak_in = peak_in.max(x.abs());
+                peak_out = peak_out.max(y.abs());
+            }
+        }
+        let hf_db = 20.0 * (peak_out / peak_in).log10();
+        assert!(
+            hf_db > -3.5,
+            "Catmull-Rom 16 kHz response @ 0.5-sample delay should be > -3.5 dB, got {hf_db:.2} dB"
+        );
 
         // Live manual drag from 0ms -> 5ms (240 samples) on a smooth 440 Hz tone must not pop
         let mut dl2 = FractionalDelayLine::new(48_000, 50.0);
@@ -549,5 +674,45 @@ mod tests {
             max_step < 0.04,
             "12 ms Hann phase snap should be completely click-free (max delta < 0.04), got {max_step}"
         );
+    }
+
+    #[test]
+    fn dsp_nan_denormal_resilience_and_crossfader_no_truncation() {
+        assert_eq!(db_to_linear(f32::NAN), 0.0);
+        assert_eq!(db_to_linear(f32::INFINITY), 0.0);
+        assert_eq!(db_to_linear(f32::NEG_INFINITY), 0.0);
+        assert_eq!(soft_clip(f32::NAN), 0.0);
+        assert_eq!(soft_clip(f32::INFINITY), 0.0);
+        assert_eq!(soft_clip(1e-40), 0.0);
+
+        let mut sg = SmoothGain::new(48_000.0, 8.0, 1.0);
+        for _ in 0..20_000 {
+            assert!(sg.next(0.0).is_finite());
+        }
+        assert_eq!(sg.next(0.0), 0.0);
+        assert_eq!(sg.next(f64::NAN), 0.0);
+
+        // Negative or NaN max_delay_ms must never panic in clamp
+        let mut dl = FractionalDelayLine::new(48_000, -5.0);
+        assert_eq!(dl.process(f32::NAN, f64::NAN), 0.0);
+        let mut dl2 = FractionalDelayLine::new(48_000, 50.0);
+        dl2.set_delay_immediate(480.0);
+        for _ in 0..10 {
+            dl2.process(0.9, 480.0);
+        }
+        dl2.clear_keeping_delay();
+        assert_eq!(dl2.process(0.0, 480.0), 0.0);
+
+        // start(192) must never permanently truncate tail_buf_mut() capacity
+        let mut xf = PhaseCrossfader::new(48_000, 12.0);
+        assert_eq!(xf.capacity(), 576);
+        xf.start(192);
+        assert_eq!(xf.len(), 192);
+        for _ in 0..192 {
+            let _ = xf.process(0.0);
+        }
+        assert!(!xf.is_active());
+        assert_eq!(xf.tail_buf_mut().len(), 576);
+        assert_eq!(xf.len(), 576);
     }
 }

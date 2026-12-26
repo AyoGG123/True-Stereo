@@ -1,20 +1,21 @@
 use crate::audio::asrc::{ClockSyncController, DynamicAsrc};
-use crate::audio::diag;
+use crate::audio::diag::{self, RtDiagEvent};
 use crate::audio::dsp::{
     db_to_linear, soft_clip, write_channel_frame, CosineFade, FadeState, FractionalDelayLine,
     PhaseCrossfader, SmoothGain, StereoSide,
 };
 use crate::audio::hotplug::{HotplugMonitor, SystemAudioEvent};
 use crate::audio::realtime::{
-    boost_process_priority, qpc_now_seconds, AtomicF32, AtomicF64, HighResTimerGuard, MmcssGuard,
-    PinnedF32Buffer, PinnedSpscRingBuffer,
+    boost_process_priority, enable_denormals_zero_mode, qpc_now_seconds, AtomicF32, AtomicF64,
+    CachePadded, HighResTimerGuard, MmcssGuard, PinnedF32Buffer, PinnedSpscRingBuffer,
 };
 use crate::audio::wasapi::{
     create_device_enumerator, open_capture_stream, open_render_stream, read_raw_sample,
-    resolve_bound_device, write_raw_frame, ComGuard, DeviceFlow, OutputModeTier, TransportKind,
+    resolve_bound_device, write_raw_frame, ComGuard, DeviceFlow, HwClockReading, OutputModeTier,
+    TransportKind,
 };
 use crate::config::{AppConfig, CaptureMode, ChannelMapMode, DeviceBinding, LatencyProfile};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -106,9 +107,21 @@ pub fn transport_from_u8(v: u8) -> TransportKind {
     }
 }
 
+#[inline]
+fn side_u8(side: StereoSide) -> u8 {
+    match side {
+        StereoSide::Left => 0,
+        StereoSide::Right => 1,
+    }
+}
+
 /// Real-time lock-free parameter block shared between UI and Audio Engine threads.
+/// Hot fields written by Capture, Left, and Right workers are separated across cache lines
+/// to eliminate false sharing and priority inversion.
 pub struct LiveParams {
     pub running: AtomicBool,
+    /// Monotonic epoch incremented on every stop edge so rapid stop->start toggles are never missed.
+    pub run_epoch: AtomicU64,
     pub swap_lr: AtomicBool,
     pub channel_mode: AtomicU8,
     pub latency_profile: AtomicU8,
@@ -128,37 +141,45 @@ pub struct LiveParams {
     /// Set true during ACPI suspend so workers pause cleanly without error spam.
     pub suspended: AtomicBool,
 
-    /// Current capture stream sample rate, measured packet period (ms), and format generation.
-    pub capture_sample_rate: AtomicU32,
+    #[allow(dead_code)]
+    _pad_capture: [u64; 8],
+    /// Packed atomic `(format_epoch_u32 << 32) | sample_rate_u32` (zero TOCTOU torn reads!).
+    capture_format_state: CachePadded<AtomicU64>,
     pub capture_period_ms: AtomicF32,
-    pub capture_format_epoch: AtomicU64,
     /// Single unified wall-clock origin (`qpc_sec - master_samples / sr`) shared bit-identically by L & R.
     pub capture_origin: AtomicF64,
     /// Monotonic master sample counter pushed by capture (shared across L & R).
     pub capture_master_samples: AtomicU64,
-    /// Exact per-ring sample-index offset (`master_samples - ring.total_written()`) to survive single-side disconnects.
+    /// Exact per-ring sample-index offset (`master_samples - ring.total_written()`), updated only on overrun.
     pub ring_offset_l: AtomicI64,
     pub ring_offset_r: AtomicI64,
-    /// Each output worker's requested safe target total latency (ms); both sides lock to `max(L, R)` with zero split.
+
+    #[allow(dead_code)]
+    _pad_left: [u64; 8],
     pub left_req_target_ms: AtomicF64,
+    pub left_excl_baseline_sec: AtomicF64,
+    pub left_excl_stream_key: AtomicU64,
+    /// Optional one-shot stress fault injection for Left (0 = none, 1..=500 = sleep N ms, 9999 = force starve).
+    pub inject_fault_l: AtomicU32,
+
+    #[allow(dead_code)]
+    _pad_right: [u64; 8],
     pub right_req_target_ms: AtomicF64,
+    pub right_excl_baseline_sec: AtomicF64,
+    pub right_excl_stream_key: AtomicU64,
+    /// Optional one-shot stress fault injection for Right (0 = none, 1..=500 = sleep N ms, 9999 = force starve).
+    pub inject_fault_r: AtomicU32,
+
+    #[allow(dead_code)]
+    _pad_shared_mode: [u64; 8],
     /// Coordinated output pipeline tier (`OutputModeTier`: Exclusive -> SharedLowLatency -> SharedStandard)
     /// shared by BOTH L & R wired/USB workers so the stereo pair never splits into asymmetric WASAPI modes!
     pub output_mode_tier: AtomicU8,
     /// Monotonic epoch incremented whenever coordinated output mode changes so the peer transitions in lockstep.
     pub mode_epoch: AtomicU64,
-    /// Published calibrated Exclusive hardware queue baseline (sec) + stream key `(out_sr << 32) | buffer_frames`
-    /// so a restarting worker on identical hardware can catch rare 1-period startup misses.
-    pub left_excl_baseline_sec: AtomicF64,
-    pub right_excl_baseline_sec: AtomicF64,
-    pub left_excl_stream_key: AtomicU64,
-    pub right_excl_stream_key: AtomicU64,
-    /// Coordinated adaptive headroom (ms) bumped gently after recurring real starves.
+    /// Coordinated adaptive headroom (ms) bumped gently after recurring real starves (lock-free!).
     pub adaptive_headroom_ms: AtomicF32,
-    adaptive_headroom: Mutex<AdaptiveHeadroomTracker>,
-    /// Optional one-shot stress fault injection per side (0 = none, 1..=500 = sleep N ms, 9999 = force starve).
-    pub inject_fault_l: AtomicU32,
-    pub inject_fault_r: AtomicU32,
+    adaptive_headroom: CachePadded<AtomicAdaptiveHeadroom>,
 
     pub bindings: RwLock<EngineBindings>,
 }
@@ -174,95 +195,134 @@ pub struct EngineBindings {
 
 impl LiveParams {
     pub fn from_config(cfg: &AppConfig) -> Self {
+        let mut clean = cfg.clone();
+        clean.sanitize();
         Self {
             running: AtomicBool::new(false),
-            swap_lr: AtomicBool::new(cfg.swap_lr),
-            channel_mode: AtomicU8::new(match cfg.channel_mode {
+            run_epoch: AtomicU64::new(1),
+            swap_lr: AtomicBool::new(clean.swap_lr),
+            channel_mode: AtomicU8::new(match clean.channel_mode {
                 ChannelMapMode::DuplicateBoth => 0,
                 ChannelMapMode::StrictSingleSide => 1,
             }),
-            latency_profile: AtomicU8::new(match cfg.latency_profile {
+            latency_profile: AtomicU8::new(match clean.latency_profile {
                 LatencyProfile::UltraLow => 0,
                 LatencyProfile::Balanced => 1,
                 LatencyProfile::Safe => 2,
             }),
-            master_trim_db: AtomicF32::new(cfg.master_trim_db),
-            left_trim_db: AtomicF32::new(cfg.left_trim_db),
-            right_trim_db: AtomicF32::new(cfg.right_trim_db),
-            left_delay_ms: AtomicF32::new(cfg.left_delay_ms),
-            right_delay_ms: AtomicF32::new(cfg.right_delay_ms),
-            left_invert: AtomicBool::new(cfg.left_invert),
-            right_invert: AtomicBool::new(cfg.right_invert),
+            master_trim_db: AtomicF32::new(clean.master_trim_db),
+            left_trim_db: AtomicF32::new(clean.left_trim_db),
+            right_trim_db: AtomicF32::new(clean.right_trim_db),
+            left_delay_ms: AtomicF32::new(clean.left_delay_ms),
+            right_delay_ms: AtomicF32::new(clean.right_delay_ms),
+            left_invert: AtomicBool::new(clean.left_invert),
+            right_invert: AtomicBool::new(clean.right_invert),
             test_tone: AtomicU8::new(TestToneMode::Off as u8),
             config_epoch: AtomicU64::new(1),
             hotplug_epoch: AtomicU64::new(1),
             suspended: AtomicBool::new(false),
-            capture_sample_rate: AtomicU32::new(48_000),
+            _pad_capture: [0; 8],
+            capture_format_state: CachePadded(AtomicU64::new(48_000)),
             capture_period_ms: AtomicF32::new(10.0),
-            capture_format_epoch: AtomicU64::new(0),
             capture_origin: AtomicF64::new(0.0),
             capture_master_samples: AtomicU64::new(0),
             ring_offset_l: AtomicI64::new(0),
             ring_offset_r: AtomicI64::new(0),
+            _pad_left: [0; 8],
             left_req_target_ms: AtomicF64::new(0.0),
+            left_excl_baseline_sec: AtomicF64::new(f64::NAN),
+            left_excl_stream_key: AtomicU64::new(0),
+            inject_fault_l: AtomicU32::new(0),
+            _pad_right: [0; 8],
             right_req_target_ms: AtomicF64::new(0.0),
+            right_excl_baseline_sec: AtomicF64::new(f64::NAN),
+            right_excl_stream_key: AtomicU64::new(0),
+            inject_fault_r: AtomicU32::new(0),
+            _pad_shared_mode: [0; 8],
             output_mode_tier: AtomicU8::new(OutputModeTier::Exclusive as u8),
             mode_epoch: AtomicU64::new(1),
-            left_excl_baseline_sec: AtomicF64::new(f64::NAN),
-            right_excl_baseline_sec: AtomicF64::new(f64::NAN),
-            left_excl_stream_key: AtomicU64::new(0),
-            right_excl_stream_key: AtomicU64::new(0),
             adaptive_headroom_ms: AtomicF32::new(0.0),
-            adaptive_headroom: Mutex::new(AdaptiveHeadroomTracker::new()),
-            inject_fault_l: AtomicU32::new(0),
-            inject_fault_r: AtomicU32::new(0),
+            adaptive_headroom: CachePadded(AtomicAdaptiveHeadroom::new()),
             bindings: RwLock::new(EngineBindings {
-                input_device: cfg.input_device.clone(),
-                capture_mode: cfg.capture_mode,
-                left_device: cfg.left_device.clone(),
-                right_device: cfg.right_device.clone(),
-                exclusive_mode: cfg.exclusive_mode,
+                input_device: clean.input_device,
+                capture_mode: clean.capture_mode,
+                left_device: clean.left_device,
+                right_device: clean.right_device,
+                exclusive_mode: clean.exclusive_mode,
             }),
         }
     }
 
+    #[inline]
+    pub fn load_capture_format(&self) -> (u32, u32) {
+        let packed = self.capture_format_state.0.load(Ordering::Acquire);
+        let sr = (packed & 0xFFFF_FFFF) as u32;
+        let epoch = (packed >> 32) as u32;
+        (sr.max(8_000), epoch)
+    }
+
+    #[inline]
+    pub fn store_capture_sample_rate(&self, sr: u32) {
+        let clean_sr = sr.max(8_000);
+        let mut cur = self.capture_format_state.0.load(Ordering::Acquire);
+        loop {
+            let cur_sr = (cur & 0xFFFF_FFFF) as u32;
+            if cur_sr == clean_sr {
+                return;
+            }
+            let next_epoch = ((cur >> 32) as u32).wrapping_add(1);
+            let next = ((next_epoch as u64) << 32) | (clean_sr as u64);
+            match self.capture_format_state.0.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn apply_config(&self, cfg: &AppConfig) {
-        self.swap_lr.store(cfg.swap_lr, Ordering::Relaxed);
+        let mut clean = cfg.clone();
+        clean.sanitize();
+        self.swap_lr.store(clean.swap_lr, Ordering::Relaxed);
         self.channel_mode.store(
-            match cfg.channel_mode {
+            match clean.channel_mode {
                 ChannelMapMode::DuplicateBoth => 0,
                 ChannelMapMode::StrictSingleSide => 1,
             },
             Ordering::Relaxed,
         );
-        let new_profile = match cfg.latency_profile {
+        let new_profile = match clean.latency_profile {
             LatencyProfile::UltraLow => 0,
             LatencyProfile::Balanced => 1,
             LatencyProfile::Safe => 2,
         };
         let profile_changed = self.latency_profile.swap(new_profile, Ordering::Relaxed) != new_profile;
-        self.master_trim_db.store(cfg.master_trim_db);
-        self.left_trim_db.store(cfg.left_trim_db);
-        self.right_trim_db.store(cfg.right_trim_db);
-        self.left_delay_ms.store(cfg.left_delay_ms);
-        self.right_delay_ms.store(cfg.right_delay_ms);
-        self.left_invert.store(cfg.left_invert, Ordering::Relaxed);
-        self.right_invert.store(cfg.right_invert, Ordering::Relaxed);
+        self.master_trim_db.store(clean.master_trim_db);
+        self.left_trim_db.store(clean.left_trim_db);
+        self.right_trim_db.store(clean.right_trim_db);
+        self.left_delay_ms.store(clean.left_delay_ms);
+        self.right_delay_ms.store(clean.right_delay_ms);
+        self.left_invert.store(clean.left_invert, Ordering::Relaxed);
+        self.right_invert.store(clean.right_invert, Ordering::Relaxed);
 
         let mut need_rebind = false;
         {
             let mut b = self.bindings.write();
-            if b.input_device != cfg.input_device
-                || b.capture_mode != cfg.capture_mode
-                || b.left_device != cfg.left_device
-                || b.right_device != cfg.right_device
-                || b.exclusive_mode != cfg.exclusive_mode
+            if b.input_device != clean.input_device
+                || b.capture_mode != clean.capture_mode
+                || b.left_device != clean.left_device
+                || b.right_device != clean.right_device
+                || b.exclusive_mode != clean.exclusive_mode
             {
-                b.input_device = cfg.input_device.clone();
-                b.capture_mode = cfg.capture_mode;
-                b.left_device = cfg.left_device.clone();
-                b.right_device = cfg.right_device.clone();
-                b.exclusive_mode = cfg.exclusive_mode;
+                b.input_device = clean.input_device;
+                b.capture_mode = clean.capture_mode;
+                b.left_device = clean.left_device;
+                b.right_device = clean.right_device;
+                b.exclusive_mode = clean.exclusive_mode;
                 need_rebind = true;
             }
         }
@@ -270,7 +330,9 @@ impl LiveParams {
             self.reset_adaptive_headroom();
         }
         if need_rebind {
-            self.reset_output_mode_tier();
+            // Reset tier silently before bumping config_epoch to prevent double teardown
+            self.output_mode_tier
+                .store(OutputModeTier::Exclusive as u8, Ordering::Release);
             self.config_epoch.fetch_add(1, Ordering::Release);
         }
     }
@@ -298,13 +360,12 @@ impl LiveParams {
             ) {
                 Ok(_) => {
                     self.mode_epoch.fetch_add(1, Ordering::Release);
-                    diag::log_event(
-                        "MODE",
-                        format!(
-                            "OutputModeTier downgraded to {:?}",
-                            OutputModeTier::from_u8(target)
-                        ),
-                    );
+                    diag::log_rt_event(RtDiagEvent::ModeDowngrade {
+                        side: 255,
+                        tier: target,
+                        severe: false,
+                        dma_storm: false,
+                    });
                     return true;
                 }
                 Err(actual) => cur = actual,
@@ -324,8 +385,7 @@ impl LiveParams {
     }
 
     pub fn record_real_starve(&self, now_qpc: f64) -> Option<f32> {
-        let mut tracker = self.adaptive_headroom.lock();
-        let next = tracker.record_starve(now_qpc);
+        let next = self.adaptive_headroom.0.record_starve(now_qpc);
         if let Some(ms) = next {
             self.adaptive_headroom_ms.store(ms);
         }
@@ -336,8 +396,7 @@ impl LiveParams {
         if self.adaptive_headroom_ms.load() <= 0.0 {
             return None;
         }
-        let mut tracker = self.adaptive_headroom.lock();
-        let next = tracker.maybe_decay(now_qpc);
+        let next = self.adaptive_headroom.0.maybe_decay(now_qpc);
         if let Some(ms) = next {
             self.adaptive_headroom_ms.store(ms);
         }
@@ -345,8 +404,7 @@ impl LiveParams {
     }
 
     pub fn reset_adaptive_headroom(&self) {
-        let mut tracker = self.adaptive_headroom.lock();
-        let val = tracker.reset();
+        let val = self.adaptive_headroom.0.reset();
         self.adaptive_headroom_ms.store(val);
     }
 
@@ -423,6 +481,9 @@ impl WorkerTelemetry {
     }
 
     pub fn clear_error(&self) {
+        if self.last_error.read().is_empty() {
+            return;
+        }
         self.last_error.write().clear();
     }
 }
@@ -495,13 +556,14 @@ pub struct StereoEngine {
     device_list_version: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     _timer_guard: HighResTimerGuard,
-    _hotplug_monitor: HotplugMonitor,
+    hotplug_monitor: Option<HotplugMonitor>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl StereoEngine {
     pub fn new(initial_config: &AppConfig) -> Self {
         let _ = boost_process_priority();
+        diag::init();
         diag::log_event(
             "ENGINE",
             format!(
@@ -530,7 +592,7 @@ impl StereoEngine {
 
         let mut threads = Vec::with_capacity(4);
 
-        // Hot-plug & power event dispatcher thread
+        // Hot-plug & power event dispatcher thread (debounces PropertyChanged bursts)
         {
             let rx = hotplug_monitor.receiver().clone();
             let params_c = Arc::clone(&params);
@@ -539,8 +601,9 @@ impl StereoEngine {
             if let Ok(h) = thread::Builder::new()
                 .name("true-stereo-events".into())
                 .spawn(move || {
+                    let mut last_prop_refresh: Option<std::time::Instant> = None;
                     while !stop_c.load(Ordering::Acquire) {
-                        match rx.recv_timeout(Duration::from_millis(150)) {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(ev) => match ev {
                                 SystemAudioEvent::SystemSuspend => {
                                     log::info!("System entering sleep: pausing audio streams");
@@ -560,11 +623,19 @@ impl StereoEngine {
                                     params_c.hotplug_epoch.fetch_add(1, Ordering::Release);
                                     dev_ver.fetch_add(1, Ordering::Release);
                                 }
+                                SystemAudioEvent::PropertyChanged(_) => {
+                                    let allow = last_prop_refresh
+                                        .map(|t| t.elapsed() >= Duration::from_millis(300))
+                                        .unwrap_or(true);
+                                    if allow {
+                                        last_prop_refresh = Some(std::time::Instant::now());
+                                        dev_ver.fetch_add(1, Ordering::Release);
+                                    }
+                                }
                                 SystemAudioEvent::DeviceStateChanged(_)
                                 | SystemAudioEvent::DeviceAdded(_)
                                 | SystemAudioEvent::DeviceRemoved(_)
-                                | SystemAudioEvent::DefaultDeviceChanged
-                                | SystemAudioEvent::PropertyChanged(_) => {
+                                | SystemAudioEvent::DefaultDeviceChanged => {
                                     params_c.hotplug_epoch.fetch_add(1, Ordering::Release);
                                     dev_ver.fetch_add(1, Ordering::Release);
                                 }
@@ -636,7 +707,7 @@ impl StereoEngine {
             device_list_version,
             shutdown,
             _timer_guard: timer_guard,
-            _hotplug_monitor: hotplug_monitor,
+            hotplug_monitor: Some(hotplug_monitor),
             threads,
         }
     }
@@ -645,6 +716,7 @@ impl StereoEngine {
         if !running {
             self.params.reset_output_mode_tier();
             self.params.reset_adaptive_headroom();
+            self.params.run_epoch.fetch_add(1, Ordering::Release);
         }
         self.params.running.store(running, Ordering::Release);
     }
@@ -721,7 +793,10 @@ impl StereoEngine {
 impl Drop for StereoEngine {
     fn drop(&mut self) {
         self.params.running.store(false, Ordering::Release);
+        self.params.run_epoch.fetch_add(1, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
+        // Drop hotplug monitor first so event dispatcher exits immediately without waiting for timeout
+        drop(self.hotplug_monitor.take());
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -736,6 +811,7 @@ fn capture_worker_loop(
     ring_r: Arc<PinnedSpscRingBuffer>,
     shutdown: Arc<AtomicBool>,
 ) {
+    enable_denormals_zero_mode();
     let _com = ComGuard::init_mta();
     let mmcss = MmcssGuard::enter_pro_audio();
     tel.mmcss_active.store(mmcss.is_active(), Ordering::Relaxed);
@@ -762,20 +838,25 @@ fn capture_worker_loop(
     let mut tone_phase_r = 0.0_f64;
     let mut tone_alt_timer = 0.0_f64;
     let mut pink = PinkNoiseGen::new();
+    let mut in_synth_tone = false;
+    let mut synth_next_qpc = 0.0_f64;
 
     while !shutdown.load(Ordering::Acquire) {
         if !params.running.load(Ordering::Acquire) || params.suspended.load(Ordering::Acquire) {
+            in_synth_tone = false;
+            synth_next_qpc = 0.0;
             ring_l.set_producer_active(false);
             ring_r.set_producer_active(false);
             params.capture_origin.store(0.0);
             params.capture_period_ms.store(10.0);
             tel.set_state(WorkerState::Idle);
             tel.peak_level.store(0.0);
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(15));
             continue;
         }
 
         let cfg_epoch = params.config_epoch.load(Ordering::Acquire);
+        let run_epoch = params.run_epoch.load(Ordering::Acquire);
         let (binding, mode) = {
             let b = params.bindings.read();
             (b.input_device.clone(), b.capture_mode)
@@ -784,6 +865,14 @@ fn capture_worker_loop(
         // Allow built-in L/R verification test tone even if no virtual capture source is bound yet!
         let test_mode = TestToneMode::from_u8(params.test_tone.load(Ordering::Relaxed));
         if binding.is_empty() && test_mode != TestToneMode::Off {
+            if !in_synth_tone {
+                in_synth_tone = true;
+                synth_next_qpc = qpc_now_seconds();
+                tel.set_state(WorkerState::Streaming);
+                *tel.active_device_name.write() = "內建左右聲道測試訊號".to_string();
+                tel.sample_rate.store(48_000, Ordering::Relaxed);
+                tel.clear_error();
+            }
             run_synthetic_test_tone_step(
                 &params,
                 &ring_l,
@@ -794,13 +883,12 @@ fn capture_worker_loop(
                 &mut tone_phase_r,
                 &mut tone_alt_timer,
                 &mut pink,
+                &mut synth_next_qpc,
             );
-            tel.set_state(WorkerState::Streaming);
-            *tel.active_device_name.write() = "內建左右聲道測試訊號".to_string();
-            tel.sample_rate.store(48_000, Ordering::Relaxed);
-            tel.clear_error();
             continue;
         }
+        in_synth_tone = false;
+        synth_next_qpc = 0.0;
 
         if binding.is_empty() {
             ring_l.set_producer_active(false);
@@ -852,10 +940,7 @@ fn capture_worker_loop(
 
         let sr = stream.format.sample_rate;
         tel.sample_rate.store(sr, Ordering::Relaxed);
-        let prev_sr = params.capture_sample_rate.swap(sr, Ordering::AcqRel);
-        if prev_sr != sr {
-            params.capture_format_epoch.fetch_add(1, Ordering::Release);
-        }
+        params.store_capture_sample_rate(sr);
 
         if unsafe { stream.client.Start() }.is_err() {
             tel.set_error("Capture IAudioClient::Start 失敗");
@@ -892,6 +977,7 @@ fn capture_worker_loop(
         loop {
             if shutdown.load(Ordering::Acquire)
                 || !params.running.load(Ordering::Acquire)
+                || params.run_epoch.load(Ordering::Acquire) != run_epoch
                 || params.suspended.load(Ordering::Acquire)
                 || params.config_epoch.load(Ordering::Acquire) != cfg_epoch
             {
@@ -900,18 +986,18 @@ fn capture_worker_loop(
 
             let mut timed_out = false;
             if stream.event_driven {
-                let wait_res = unsafe { WaitForSingleObject(stream.event_handle, 40) };
+                let wait_res = unsafe { WaitForSingleObject(stream.event_handle(), 40) };
                 if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
-                    diag::log_event(
-                        "CAPTURE",
-                        format!("Capture wait aborted (0x{:X})", wait_res.0),
-                    );
+                    diag::log_rt_event(RtDiagEvent::CaptureInterrupted {
+                        reason: "Capture wait aborted",
+                    });
                     break;
                 }
                 timed_out = wait_res == WAIT_TIMEOUT;
                 if let Err(e) = stream.pump_keepalive_silence() {
-                    log::warn!("Capture keep-alive failed: {e}; auto-recovering...");
-                    diag::log_event("CAPTURE", &e);
+                    diag::log_rt_event(RtDiagEvent::CaptureInterrupted {
+                        reason: "Loopback keep-alive 失敗",
+                    });
                     tel.set_error(e);
                     tel.recoveries.fetch_add(1, Ordering::Relaxed);
                     tel.set_state(WorkerState::Recovering);
@@ -921,30 +1007,27 @@ fn capture_worker_loop(
                 thread::sleep(Duration::from_millis(3));
             }
 
-            let mut fatal_err: Option<String> = None;
+            let mut fatal_err: Option<&'static str> = None;
             let mut batch_frames = 0usize;
             let mut max_pkt_frames = 0usize;
             let mut batch_had_discontinuity = false;
             let mut batch_master_n = 0u64;
 
-            // In LoopbackRender mode, the silent keep-alive render event can wake ~0.5-3.0 ms
-            // before audiodg commits the Loopback capture packet. If pass 0 finds 0 queued frames,
-            // yield 1 ms up to 3 times so we grab the 10 ms packet promptly instead of sleeping
-            // another full 10 ms period and doubling the sawtooth into 20 ms bursts.
-            let max_passes = if stream.event_driven && stream.loopback_keepalive.is_some() {
-                4
+            // In LoopbackRender mode, the silent keep-alive render event can wake ~0.5 ms before
+            // audiodg commits the Loopback capture packet. Spin-yield up to 0.8 ms (zero sleep
+            // granularity penalty!) so we catch the packet without stalling 4-5 ms.
+            let use_short_yield = stream.event_driven && stream.loopback_keepalive.is_some();
+            let yield_start_qpc = if use_short_yield {
+                qpc_now_seconds()
             } else {
-                1
+                0.0
             };
-            for pass in 0..max_passes {
-                if pass > 0 {
-                    thread::sleep(Duration::from_millis(1));
-                }
+            loop {
                 loop {
                     let packet_len = match unsafe { stream.capture_client.GetNextPacketSize() } {
                         Ok(n) => n,
-                        Err(e) => {
-                            fatal_err = Some(format!("Capture 斷線 ({e})"));
+                        Err(_) => {
+                            fatal_err = Some("Capture 斷線");
                             break;
                         }
                     };
@@ -956,7 +1039,7 @@ fn capture_worker_loop(
                     let mut num_frames = 0u32;
                     let mut flags = 0u32;
 
-                    if let Err(e) = unsafe {
+                    if unsafe {
                         stream.capture_client.GetBuffer(
                             &mut data_ptr,
                             &mut num_frames,
@@ -964,8 +1047,10 @@ fn capture_worker_loop(
                             None,
                             None,
                         )
-                    } {
-                        fatal_err = Some(format!("Capture GetBuffer 失敗 ({e})"));
+                    }
+                    .is_err()
+                    {
+                        fatal_err = Some("Capture GetBuffer 失敗");
                         break;
                     }
 
@@ -995,12 +1080,26 @@ fn capture_worker_loop(
                     } else {
                         let ch = stream.format.channels as usize;
                         for i in 0..frames {
-                            let raw_l = unsafe { read_raw_sample(data_ptr, &stream.format, i, 0) };
-                            let raw_r = if ch >= 2 {
+                            let mut raw_l = unsafe { read_raw_sample(data_ptr, &stream.format, i, 0) };
+                            let mut raw_r = if ch >= 2 {
                                 unsafe { read_raw_sample(data_ptr, &stream.format, i, 1) }
                             } else {
                                 raw_l
                             };
+                            // Fold Center & Surround channels cleanly on >2ch virtual endpoints
+                            if ch >= 3 {
+                                let center = unsafe { read_raw_sample(data_ptr, &stream.format, i, 2) } * 0.707_106_8;
+                                raw_l += center;
+                                raw_r += center;
+                            }
+                            if ch >= 6 {
+                                raw_l += unsafe { read_raw_sample(data_ptr, &stream.format, i, 4) } * 0.707_106_8;
+                                raw_r += unsafe { read_raw_sample(data_ptr, &stream.format, i, 5) } * 0.707_106_8;
+                            }
+                            if ch >= 8 {
+                                raw_l += unsafe { read_raw_sample(data_ptr, &stream.format, i, 6) } * 0.707_106_8;
+                                raw_r += unsafe { read_raw_sample(data_ptr, &stream.format, i, 7) } * 0.707_106_8;
+                            }
                             if swap {
                                 sl[i] = raw_r;
                                 sr_buf[i] = raw_l;
@@ -1011,33 +1110,45 @@ fn capture_worker_loop(
                         }
                     }
 
-                    let _ = ring_l.push_slice(&sl[..frames]);
-                    let _ = ring_r.push_slice(&sr_buf[..frames]);
+                    let pushed_l = ring_l.push_slice(&sl[..frames]);
+                    let pushed_r = ring_r.push_slice(&sr_buf[..frames]);
                     let master_n = params
                         .capture_master_samples
                         .fetch_add(frames as u64, Ordering::AcqRel)
                         + (frames as u64);
-                    params.ring_offset_l.store(
-                        (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
-                        Ordering::Release,
-                    );
-                    params.ring_offset_r.store(
-                        (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
-                        Ordering::Release,
-                    );
+                    // Only rewrite ring_offset and bump overrun_epoch when an overrun actually dropped samples
+                    if pushed_l < frames {
+                        params.ring_offset_l.store(
+                            (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
+                            Ordering::Release,
+                        );
+                        ring_l.mark_overrun_committed();
+                    }
+                    if pushed_r < frames {
+                        params.ring_offset_r.store(
+                            (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
+                            Ordering::Release,
+                        );
+                        ring_r.mark_overrun_committed();
+                    }
                     batch_frames = batch_frames.saturating_add(frames);
                     max_pkt_frames = max_pkt_frames.max(frames);
                     batch_had_discontinuity |= is_discontinuity;
                     batch_master_n = master_n;
 
-                    if let Err(e) = unsafe { stream.capture_client.ReleaseBuffer(num_frames) } {
-                        fatal_err = Some(format!("Capture ReleaseBuffer 失敗 ({e})"));
+                    if unsafe { stream.capture_client.ReleaseBuffer(num_frames) }.is_err() {
+                        fatal_err = Some("Capture ReleaseBuffer 失敗");
                         break;
                     }
                 }
-                if batch_frames > 0 || fatal_err.is_some() {
+                if batch_frames > 0
+                    || fatal_err.is_some()
+                    || !use_short_yield
+                    || (qpc_now_seconds() - yield_start_qpc) >= 0.0008
+                {
                     break;
                 }
+                thread::yield_now();
             }
 
             // Update capture wall-clock origin and hysteretic burst ceiling ONCE after draining
@@ -1103,16 +1214,12 @@ fn capture_worker_loop(
                     );
                     if snapped && prev_origin != 0.0 {
                         let new_origin = params.capture_origin.load();
-                        diag::log_event(
-                            "CAPTURE",
-                            format!(
-                                "capture_origin snapped {:+.2} ms (discont={}, batch={}f, max_pkt={}f)",
-                                (new_origin - prev_origin) * 1000.0,
-                                batch_had_discontinuity,
-                                batch_frames,
-                                max_pkt_frames
-                            ),
-                        );
+                        diag::log_rt_event(RtDiagEvent::CaptureOriginSnapped {
+                            delta_ms_x100: ((new_origin - prev_origin) * 100_000.0).round() as i32,
+                            discont: batch_had_discontinuity,
+                            batch_frames: batch_frames as u32,
+                            max_pkt_frames: max_pkt_frames as u32,
+                        });
                     }
                 }
             }
@@ -1126,16 +1233,12 @@ fn capture_worker_loop(
                 if let Some(reason) =
                     cap_health.observe(health_now, stream.event_driven, timed_out, batch_frames)
                 {
-                    fatal_err = Some(reason.to_string());
+                    fatal_err = Some(reason);
                 }
             }
 
             if let Some(err) = fatal_err {
-                log::warn!("Capture stream interrupted: {err}; auto-recovering...");
-                diag::log_event(
-                    "CAPTURE",
-                    format!("Capture stream interrupted: {err}; auto-recovering"),
-                );
+                diag::log_rt_event(RtDiagEvent::CaptureInterrupted { reason: err });
                 tel.set_error(err);
                 tel.recoveries.fetch_add(1, Ordering::Relaxed);
                 tel.set_state(WorkerState::Recovering);
@@ -1220,10 +1323,38 @@ fn fill_test_tone(
             TestToneMode::RightOnly => (false, true),
             TestToneMode::Alternating => {
                 *alt_timer = (*alt_timer + dt) % 2.0;
-                if *alt_timer < 0.85 {
-                    (true, false)
-                } else if *alt_timer >= 1.0 && *alt_timer < 1.85 {
-                    (false, true)
+                // Smooth 5 ms raised-cosine ramps prevent switching clicks
+                let ramp = |pos: f64| -> f32 {
+                    let t = (pos / 0.005).clamp(0.0, 1.0) as f32;
+                    0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+                };
+                let t = *alt_timer;
+                if t < 0.85 {
+                    let env = if t < 0.005 {
+                        ramp(t)
+                    } else if t > 0.845 {
+                        ramp(0.85 - t)
+                    } else {
+                        1.0
+                    };
+                    out_l[i] = (phase_l.sin() as f32) * amp * env;
+                    out_r[i] = 0.0;
+                    *phase_l = (*phase_l + inc_l) % TAU;
+                    *phase_r = (*phase_r + inc_r) % TAU;
+                    continue;
+                } else if t >= 1.0 && t < 1.85 {
+                    let env = if t < 1.005 {
+                        ramp(t - 1.0)
+                    } else if t > 1.845 {
+                        ramp(1.85 - t)
+                    } else {
+                        1.0
+                    };
+                    out_l[i] = 0.0;
+                    out_r[i] = (phase_r.sin() as f32) * amp * env;
+                    *phase_l = (*phase_l + inc_l) % TAU;
+                    *phase_r = (*phase_r + inc_r) % TAU;
+                    continue;
                 } else {
                     (false, false)
                 }
@@ -1257,12 +1388,10 @@ fn run_synthetic_test_tone_step(
     phase_r: &mut f64,
     alt_timer: &mut f64,
     pink: &mut PinkNoiseGen,
+    next_qpc: &mut f64,
 ) {
     let sr = 48_000_u32;
-    let prev = params.capture_sample_rate.swap(sr, Ordering::AcqRel);
-    if prev != sr {
-        params.capture_format_epoch.fetch_add(1, Ordering::Release);
-    }
+    params.store_capture_sample_rate(sr);
     ring_l.set_producer_active(true);
     ring_r.set_producer_active(true);
 
@@ -1278,23 +1407,39 @@ fn run_synthetic_test_tone_step(
         alt_timer,
         pink,
     );
-    let _ = ring_l.push_slice(&scratch_l.as_slice()[..frames]);
-    let _ = ring_r.push_slice(&scratch_r.as_slice()[..frames]);
+    let pushed_l = ring_l.push_slice(&scratch_l.as_slice()[..frames]);
+    let pushed_r = ring_r.push_slice(&scratch_r.as_slice()[..frames]);
     let cap_now = qpc_now_seconds();
     let master_n = params
         .capture_master_samples
         .fetch_add(frames as u64, Ordering::AcqRel)
         + (frames as u64);
-    params.ring_offset_l.store(
-        (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
-        Ordering::Release,
-    );
-    params.ring_offset_r.store(
-        (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
-        Ordering::Release,
-    );
+    if pushed_l < frames {
+        params.ring_offset_l.store(
+            (master_n as i64).wrapping_sub(ring_l.total_written() as i64),
+            Ordering::Release,
+        );
+        ring_l.mark_overrun_committed();
+    }
+    if pushed_r < frames {
+        params.ring_offset_r.store(
+            (master_n as i64).wrapping_sub(ring_r.total_written() as i64),
+            Ordering::Release,
+        );
+        ring_r.mark_overrun_committed();
+    }
     update_capture_origin(&params.capture_origin, master_n, sr, cap_now);
-    thread::sleep(Duration::from_millis(5));
+    // Wall-clock QPC deadline pacing avoids real-time deficit from sleep(5ms) oversleeping
+    *next_qpc += (frames as f64) / (sr as f64);
+    let rem = *next_qpc - qpc_now_seconds();
+    if rem < -0.050 {
+        *next_qpc = qpc_now_seconds();
+    } else if rem > 0.0015 {
+        thread::sleep(Duration::from_secs_f64(rem - 0.0008));
+    }
+    while qpc_now_seconds() < *next_qpc {
+        thread::yield_now();
+    }
 }
 
 /// Hysteretic peak-envelope tracker for capture wakeup burst duration (ms).
@@ -1357,29 +1502,31 @@ impl CapturePeriodTracker {
         let batch_ms = ((batch_frames as f32) * 1000.0 / (sr.max(1) as f32)).clamp(2.0, 30.0);
 
         if !self.warmup_done {
-            // Skip packet #1 discontinuity spike during warmup; track top-2 observed burst sizes
-            // so a single startup glitch is ignored while genuine recurring 20 ms bursts lock immediately.
-            if !(had_discontinuity && self.warmup_samples == 0) {
-                self.warmup_samples = self.warmup_samples.saturating_add(1);
-                if batch_ms >= self.warmup_max1_ms {
-                    self.warmup_max2_ms = self.warmup_max1_ms;
-                    self.warmup_max1_ms = batch_ms;
-                } else if batch_ms > self.warmup_max2_ms {
-                    self.warmup_max2_ms = batch_ms;
-                }
-                if self.warmup_samples >= 5 {
-                    let initial = if self.warmup_max2_ms > 0.0 {
-                        self.warmup_max2_ms
-                    } else {
-                        self.warmup_max1_ms
-                    };
-                    self.confirmed_ms = initial.clamp(2.0, 25.0);
-                    self.published_ms = self.confirmed_ms;
-                    self.last_qpc = now_qpc;
-                    self.window_start_qpc = now_qpc;
-                    self.window_max_ms = 0.0;
-                    self.warmup_done = true;
-                }
+            // Skip at most the first discontinuity packet during warmup so persistent
+            // DATA_DISCONTINUITY flags never permanently lock out warmup completion.
+            if had_discontinuity && self.warmup_samples == 0 && self.window_max_ms == 0.0 {
+                self.window_max_ms = -1.0;
+                return self.published_ms;
+            }
+            self.warmup_samples = self.warmup_samples.saturating_add(1);
+            if batch_ms >= self.warmup_max1_ms {
+                self.warmup_max2_ms = self.warmup_max1_ms;
+                self.warmup_max1_ms = batch_ms;
+            } else if batch_ms > self.warmup_max2_ms {
+                self.warmup_max2_ms = batch_ms;
+            }
+            if self.warmup_samples >= 5 {
+                let initial = if self.warmup_max2_ms > 0.0 {
+                    self.warmup_max2_ms
+                } else {
+                    self.warmup_max1_ms
+                };
+                self.confirmed_ms = initial.clamp(2.0, 25.0);
+                self.published_ms = self.confirmed_ms;
+                self.last_qpc = now_qpc;
+                self.window_start_qpc = now_qpc;
+                self.window_max_ms = 0.0;
+                self.warmup_done = true;
             }
             return self.published_ms;
         }
@@ -1545,6 +1692,106 @@ impl CaptureOriginTracker {
     }
 }
 
+/// Lock-free packed atomic adaptive headroom state (eliminates Mutex priority inversion in RT loop!).
+/// Layout: bits 0..8 = headroom tenths of ms (0..=90), bits 8..36 = last_event_tick (100 ms units),
+/// bits 36..64 = prev_incident_tick (100 ms units, 0 = none).
+struct AtomicAdaptiveHeadroom(AtomicU64);
+
+impl AtomicAdaptiveHeadroom {
+    const STEP_TENTHS: u64 = 30; // +3.0 ms
+    const MAX_TENTHS: u64 = 90; // cap +9.0 ms
+    const COALESCE_TICKS: u32 = 5; // 0.5 s
+    const ESCALATE_WINDOW_TICKS: u32 = 1200; // 120 s
+    const DECAY_QUIET_TICKS: u32 = 3000; // 300 s
+    const TICK_MASK: u32 = 0x0FFF_FFFF;
+
+    fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn to_tick(now_qpc: f64) -> u32 {
+        let raw = ((now_qpc.max(0.0) * 10.0) as u64) & (Self::TICK_MASK as u64);
+        (raw as u32).max(1)
+    }
+
+    #[inline]
+    fn unpack(v: u64) -> (u64, u32, u32) {
+        let tenths = v & 0xFF;
+        let last_tick = ((v >> 8) as u32) & Self::TICK_MASK;
+        let prev_tick = ((v >> 36) as u32) & Self::TICK_MASK;
+        (tenths, last_tick, prev_tick)
+    }
+
+    #[inline]
+    fn pack(tenths: u64, last_tick: u32, prev_tick: u32) -> u64 {
+        (tenths & 0xFF)
+            | (((last_tick & Self::TICK_MASK) as u64) << 8)
+            | (((prev_tick & Self::TICK_MASK) as u64) << 36)
+    }
+
+    #[inline]
+    fn tick_diff(now_tick: u32, old_tick: u32) -> u32 {
+        now_tick.wrapping_sub(old_tick) & Self::TICK_MASK
+    }
+
+    fn reset(&self) -> f32 {
+        self.0.store(0, Ordering::Release);
+        0.0
+    }
+
+    fn record_starve(&self, now_qpc: f64) -> Option<f32> {
+        let now_tick = Self::to_tick(now_qpc);
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let (tenths, last_tick, prev_tick) = Self::unpack(cur);
+            if last_tick != 0 && Self::tick_diff(now_tick, last_tick) <= Self::COALESCE_TICKS {
+                return None;
+            }
+            let (next_tenths, next_prev, bumped) = if prev_tick != 0
+                && Self::tick_diff(now_tick, prev_tick) <= Self::ESCALATE_WINDOW_TICKS
+            {
+                let nt = (tenths + Self::STEP_TENTHS).min(Self::MAX_TENTHS);
+                (nt, 0, nt != tenths)
+            } else {
+                (tenths, now_tick, false)
+            };
+            let next = Self::pack(next_tenths, now_tick, next_prev);
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return if bumped { Some((next_tenths as f32) * 0.1) } else { None },
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn maybe_decay(&self, now_qpc: f64) -> Option<f32> {
+        let now_tick = Self::to_tick(now_qpc);
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let (tenths, last_tick, prev_tick) = Self::unpack(cur);
+            if tenths == 0 || last_tick == 0 {
+                return None;
+            }
+            if Self::tick_diff(now_tick, last_tick) < Self::DECAY_QUIET_TICKS {
+                return None;
+            }
+            let next_tenths = tenths.saturating_sub(10); // -1.0 ms
+            let next = Self::pack(next_tenths, now_tick, prev_tick);
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some((next_tenths as f32) * 0.1),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 struct AdaptiveHeadroomTracker {
     headroom_ms: f32,
     last_starve_qpc: f64,
@@ -1552,6 +1799,7 @@ struct AdaptiveHeadroomTracker {
     last_decay_qpc: f64,
 }
 
+#[cfg(test)]
 impl AdaptiveHeadroomTracker {
     const STEP_MS: f32 = 3.0;
     const MAX_HEADROOM_MS: f32 = 9.0;
@@ -1638,6 +1886,21 @@ fn update_capture_origin_alpha(
 /// Fully independent Real-Time Output Worker (one dedicated thread for Left, one for Right).
 /// Includes: VirtualLock buffers, MMCSS Pro Audio, IAudioClient3 minimal period,
 /// 16-tap Kaiser ASRC + PI Clock-Drift Sync, Optional Delay Line, Cosine De-Click, and Auto-Recovery.
+#[inline]
+fn compute_sync_exit_skip(
+    cur_lat_frames: f64,
+    target_frames: f64,
+    avail_ring: usize,
+    min_safe_ring: usize,
+) -> Option<usize> {
+    if cur_lat_frames < target_frames + 16.0 || avail_ring < min_safe_ring {
+        return None;
+    }
+    let desired_excess = ((cur_lat_frames - target_frames - 16.0).max(0.0).round()) as usize;
+    let max_skip = avail_ring.saturating_sub(min_safe_ring);
+    Some(desired_excess.min(max_skip))
+}
+
 fn output_worker_loop(
     side: StereoSide,
     params: Arc<LiveParams>,
@@ -1645,6 +1908,7 @@ fn output_worker_loop(
     ring: Arc<PinnedSpscRingBuffer>,
     shutdown: Arc<AtomicBool>,
 ) {
+    enable_denormals_zero_mode();
     let _com = ComGuard::init_mta();
     let mmcss = MmcssGuard::enter_pro_audio();
     tel.mmcss_active.store(mmcss.is_active(), Ordering::Relaxed);
@@ -1661,6 +1925,7 @@ fn output_worker_loop(
     let mut startup_phase_retries = 0u32;
     let mut prev_was_fast_dma_reset = false;
     let mut saved_drift_integral: Option<(u32, u32, f64)> = None;
+    let side_id = side_u8(side);
 
     while !shutdown.load(Ordering::Acquire) {
         if !params.running.load(Ordering::Acquire) || params.suspended.load(Ordering::Acquire) {
@@ -1670,16 +1935,21 @@ fn output_worker_loop(
             tel.drift_ppm.store(0.0);
             ring.clear_consumer();
             clear_excl_baseline(&params, side);
+            match side {
+                StereoSide::Left => params.left_req_target_ms.store(0.0),
+                StereoSide::Right => params.right_req_target_ms.store(0.0),
+            }
             exclusive_fault_count = 0;
             dma_reset_storm.reset();
             startup_phase_retries = 0;
             prev_was_fast_dma_reset = false;
             saved_drift_integral = None;
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(15));
             continue;
         }
 
         let cfg_epoch = params.config_epoch.load(Ordering::Acquire);
+        let run_epoch = params.run_epoch.load(Ordering::Acquire);
         if cfg_epoch != last_cfg_epoch {
             last_cfg_epoch = cfg_epoch;
             exclusive_fault_count = 0;
@@ -1709,6 +1979,10 @@ fn output_worker_loop(
             tel.set_error("尚未指派設備");
             ring.clear_consumer();
             clear_excl_baseline(&params, side);
+            match side {
+                StereoSide::Left => params.left_req_target_ms.store(0.0),
+                StereoSide::Right => params.right_req_target_ms.store(0.0),
+            }
             prev_was_fast_dma_reset = false;
             thread::sleep(Duration::from_millis(120));
             continue;
@@ -1731,6 +2005,10 @@ fn output_worker_loop(
                 tel.set_error(err);
                 ring.clear_consumer();
                 clear_excl_baseline(&params, side);
+                match side {
+                    StereoSide::Left => params.left_req_target_ms.store(0.0),
+                    StereoSide::Right => params.right_req_target_ms.store(0.0),
+                }
                 prev_was_fast_dma_reset = false;
                 wait_for_retry_or_hotplug(&params, &shutdown, 400);
                 continue;
@@ -1753,11 +2031,20 @@ fn output_worker_loop(
             }
         };
 
-        let out_sr = stream.format.sample_rate;
-        let in_sr = params.capture_sample_rate.load(Ordering::Acquire).max(8000);
-        let fmt_epoch = params.capture_format_epoch.load(Ordering::Acquire);
+        let out_sr = stream.format.sample_rate.max(8_000);
+        let (in_sr, fmt_epoch) = params.load_capture_format();
         let is_wireless = info.transport.is_wireless();
         let initial_profile = params.get_latency_profile();
+
+        // Grow staging buffers if a driver opens with > 8192 frames
+        let needed_out = stream.buffer_frames as usize;
+        if needed_out > stage_out.len() {
+            stage_out = PinnedF32Buffer::new_zeroed(needed_out.next_power_of_two());
+        }
+        let needed_in = ((needed_out as f64) * (in_sr as f64) / (out_sr as f64)).ceil() as usize + 512;
+        if needed_in > stage_in.len() {
+            stage_in = PinnedF32Buffer::new_zeroed(needed_in.next_power_of_two());
+        }
 
         // Keep L & R strictly symmetric across ALL wired/USB WASAPI tiers (Exclusive -> SharedLowLatency ->
         // SharedStandard) so the stereo pair never splits into mismatched Windows mixer latencies!
@@ -1819,6 +2106,11 @@ fn output_worker_loop(
             }
         }
         let mut delay_line = FractionalDelayLine::new(out_sr, 250.0);
+        let init_delay_ms = match side {
+            StereoSide::Left => params.left_delay_ms.load(),
+            StereoSide::Right => params.right_delay_ms.load(),
+        };
+        delay_line.set_delay_immediate((init_delay_ms.max(0.0) as f64) * (out_sr as f64) * 0.001);
         let mut xfader = PhaseCrossfader::new(out_sr, 12.0);
         let mut fade = CosineFade::new(out_sr, 8.0);
         let mut gain_smoother = SmoothGain::new(out_sr as f64, 8.0, 1.0);
@@ -1859,11 +2151,16 @@ fn output_worker_loop(
             }
         }
 
-        let mut excl_clock = ExclusiveClockTracker::new(
+        let initial_hw_played_sec = match stream.hardware_play_position_status() {
+            HwClockReading::Valid(p, _) if p > 1.0 => p,
+            _ => 0.0,
+        };
+        let mut excl_clock = ExclusiveClockTracker::new_with_offset(
             stream.buffer_frames,
             out_sr,
             stream.clock.is_some() && stream.clock_freq > 0,
             prefilled_frames,
+            initial_hw_played_sec,
         );
 
         if let Err(e) = unsafe { stream.client.Start() } {
@@ -1904,45 +2201,43 @@ fn output_worker_loop(
         let mut exclusive_dma_reset = false;
         let mut exclusive_dma_counts_storm = false;
         let mut excl_baseline_published = false;
-        let mut last_overrun_count = ring.overrun_count();
+        let mut last_overrun_epoch = ring.overrun_epoch();
         let mut last_overrun_log_qpc = 0.0_f64;
         let mut last_starve_log_qpc = 0.0_f64;
         let mut last_decay_check_qpc = 0.0_f64;
+        let mut shared_zero_timeout_streak = 0u32;
+        let mut last_pub_target_q = (my_target_ms * 2.0).ceil() * 0.5;
+        let asrc_taps = asrc.taps();
+        let asrc_gd = asrc.group_delay_samples();
+        let mut prime_buf = [0.0_f32; 256];
 
         // Inner real-time render loop (ZERO heap allocations, ZERO mutexes!)
         loop {
             if shutdown.load(Ordering::Acquire)
                 || !params.running.load(Ordering::Acquire)
+                || params.run_epoch.load(Ordering::Acquire) != run_epoch
                 || params.suspended.load(Ordering::Acquire)
                 || params.config_epoch.load(Ordering::Acquire) != cfg_epoch
-                || params.capture_format_epoch.load(Ordering::Acquire) != fmt_epoch
+                || params.load_capture_format().1 != fmt_epoch
                 || params.mode_epoch.load(Ordering::Acquire) != active_mode_epoch
             {
                 break;
             }
 
-            let wait_res = unsafe { WaitForSingleObject(stream.event_handle, 80) };
+            let wait_res = unsafe { WaitForSingleObject(stream.event_handle(), 80) };
             if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
                 break;
             }
             if stream.exclusive_active && wait_res == WAIT_TIMEOUT {
+                diag::log_rt_event(RtDiagEvent::ExclusiveTimeout {
+                    side: side_id,
+                    synced,
+                });
                 if synced {
-                    let msg = format!(
-                        "{:?} Exclusive event timed out during streaming (80 ms OS/EAC hitch); rebuilding stream cleanly",
-                        side
-                    );
-                    log::warn!("{msg}");
-                    diag::log_event("RENDER", &msg);
                     tel.set_error("系統卡頓導致獨佔中斷逾時，自動重建串流以恢復相位...");
                     exclusive_dma_reset = true;
                     exclusive_dma_counts_storm = true;
                 } else {
-                    let msg = format!(
-                        "{:?} Exclusive event timed out before stream synced (driver not signaling); rebuilding",
-                        side
-                    );
-                    log::warn!("{msg}");
-                    diag::log_event("RENDER", &msg);
                     tel.set_error("獨佔硬體中斷未啟動，自動重建串流中...");
                     exclusive_health_fault = true;
                 }
@@ -1983,7 +2278,17 @@ fn output_worker_loop(
                 stream.buffer_frames,
                 out_sr,
             ) + (params.adaptive_headroom_ms.load() as f64);
-            let shared_target_ms = publish_and_sync_target_ms(&params, side, my_target_ms);
+            let quantized_my = (my_target_ms * 2.0).ceil() * 0.5;
+            let shared_target_ms = if (quantized_my - last_pub_target_q).abs() > 0.01 {
+                last_pub_target_q = quantized_my;
+                publish_and_sync_target_ms(&params, side, my_target_ms)
+            } else {
+                let peer_req = match side {
+                    StereoSide::Left => params.right_req_target_ms.load(),
+                    StereoSide::Right => params.left_req_target_ms.load(),
+                };
+                last_pub_target_q.max(peer_req)
+            };
             if cur_profile != active_profile
                 || (shared_target_ms - tel.target_ms.load()).abs() > 0.01
             {
@@ -2016,7 +2321,42 @@ fn output_worker_loop(
                 (p, n)
             };
             if frames_to_write == 0 {
+                if !stream.exclusive_active && wait_res == WAIT_TIMEOUT {
+                    shared_zero_timeout_streak = shared_zero_timeout_streak.saturating_add(1);
+                    if shared_zero_timeout_streak >= 10 {
+                        diag::log_rt_event(RtDiagEvent::SharedEndpointFrozen { side: side_id });
+                        tel.set_error("共用輸出端點長時間無回應，自動重建串流中...");
+                        tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                        tel.set_state(WorkerState::Recovering);
+                        break;
+                    }
+                }
                 continue;
+            }
+            shared_zero_timeout_streak = 0;
+
+            // Detect committed producer overrun BEFORE reading ring_offset so pre-overrun samples
+            // can never pair with a post-overrun timestamp offset!
+            let cur_ov_epoch = ring.overrun_epoch();
+            if cur_ov_epoch != last_overrun_epoch {
+                let dropped_avail = ring.available_read();
+                ring.clear_consumer();
+                stage_pos = 0;
+                stage_len = 0;
+                delay_line.clear_keeping_delay();
+                last_overrun_epoch = cur_ov_epoch;
+                synced = false;
+                fade.snap_silent();
+                xfader.cancel();
+                tel.set_state(WorkerState::Syncing);
+                if now - last_overrun_log_qpc >= 2.0 {
+                    last_overrun_log_qpc = now;
+                    diag::log_rt_event(RtDiagEvent::SyncRingCleared {
+                        side: side_id,
+                        avail_ring: dropped_avail as u32,
+                        overruns: ring.overrun_count(),
+                    });
+                }
             }
 
             let target_frames = clock_ctrl.target_frames();
@@ -2033,7 +2373,8 @@ fn output_worker_loop(
             // which smooths USB 1 ms SOF quantization noise AND catches 100% of hardware DMA underruns /
             // missed callbacks / clock jumps so L & R never lock onto a permanently biased offset!
             let (t_play_first, clock_ready_for_sync) = if stream.exclusive_active {
-                match excl_clock.observe(now, dt, stream.hardware_play_position()) {
+                let reading = stream.hardware_play_position_status();
+                match excl_clock.observe_status(now, dt, reading) {
                     ExclusiveClockSample::Locked {
                         t_play_first,
                         ready_for_sync,
@@ -2048,15 +2389,13 @@ fn output_worker_loop(
                                 ) {
                                     LowBaselineAction::Ok => {}
                                     LowBaselineAction::Retry => {
-                                        let msg = format!(
-                                            "{:?} Exclusive baseline too low ({:.2} ms / {:.2} ms); rebuilding cleanly (retry {}/3)",
-                                            side,
-                                            my_base * 1000.0,
-                                            buf_sec * 1000.0,
-                                            startup_phase_retries + 1
-                                        );
-                                        log::warn!("{msg}");
-                                        diag::log_event("CLOCK", &msg);
+                                        diag::log_rt_event(RtDiagEvent::ExclusiveBaselineLow {
+                                            side: side_id,
+                                            base_ms_x100: (my_base * 100_000.0).round() as i32,
+                                            buf_ms_x100: (buf_sec * 100_000.0).round() as i32,
+                                            retry: (startup_phase_retries + 1) as u8,
+                                            escalated: false,
+                                        });
                                         startup_phase_retries += 1;
                                         exclusive_dma_reset = true;
                                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -2064,14 +2403,14 @@ fn output_worker_loop(
                                         break;
                                     }
                                     LowBaselineAction::Escalate => {
-                                        let msg = format!(
-                                            "{:?} Exclusive baseline stayed too low ({:.2} ms / {:.2} ms); escalating health fault",
-                                            side,
-                                            my_base * 1000.0,
-                                            buf_sec * 1000.0
-                                        );
-                                        log::warn!("{msg}");
-                                        diag::log_event("CLOCK", &msg);
+                                        diag::log_rt_event(RtDiagEvent::ExclusiveBaselineLow {
+                                            side: side_id,
+                                            base_ms_x100: (my_base * 100_000.0).round() as i32,
+                                            buf_ms_x100: (buf_sec * 100_000.0).round() as i32,
+                                            retry: startup_phase_retries as u8,
+                                            escalated: true,
+                                        });
+                                        startup_phase_retries = 0;
                                         tel.set_error("獨佔硬體啟動基準線異常，自動重建串流中...");
                                         exclusive_health_fault = true;
                                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -2088,14 +2427,11 @@ fn output_worker_loop(
                                     buf_sec,
                                     startup_phase_retries,
                                 ) {
-                                    let msg = format!(
-                                        "{:?} Exclusive baseline ({:.2} ms) lagged 1 period behind identical peer; rebuilding cleanly (retry {}/3)",
-                                        side,
-                                        my_base * 1000.0,
-                                        startup_phase_retries + 1
-                                    );
-                                    log::warn!("{msg}");
-                                    diag::log_event("CLOCK", &msg);
+                                    diag::log_rt_event(RtDiagEvent::ExclusivePeerLagRetry {
+                                        side: side_id,
+                                        base_ms_x100: (my_base * 100_000.0).round() as i32,
+                                        retry: (startup_phase_retries + 1) as u8,
+                                    });
                                     startup_phase_retries += 1;
                                     exclusive_dma_reset = true;
                                     tel.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -2108,34 +2444,19 @@ fn output_worker_loop(
                                     }
                                     publish_excl_baseline(&params, side, stream_key, my_base);
                                     excl_baseline_published = true;
-                                    diag::log_event(
-                                        "CLOCK",
-                                        format!(
-                                            "{:?} Exclusive baseline locked: {:.2} ms (buf={:.2} ms, sr={} Hz)",
-                                            side,
-                                            my_base * 1000.0,
-                                            buf_sec * 1000.0,
-                                            out_sr
-                                        ),
-                                    );
+                                    diag::log_rt_event(RtDiagEvent::ExclusiveBaselineLocked {
+                                        side: side_id,
+                                        base_ms_x100: (my_base * 100_000.0).round() as i32,
+                                        buf_ms_x100: (buf_sec * 100_000.0).round() as i32,
+                                        sr: out_sr,
+                                    });
                                 }
                             }
                         }
                         (t_play_first, ready_for_sync)
                     }
                     ExclusiveClockSample::HardwareDiscontinuity(reason) => {
-                        log::warn!(
-                            "{:?} Exclusive hardware discontinuity ({reason}); cleanly resetting stream to restore exact L/R phase...",
-                            side
-                        );
-                        diag::log_event(
-                            "CLOCK",
-                            format!(
-                                "{:?} HardwareDiscontinuity: {reason} | {}",
-                                side,
-                                excl_clock.diag_summary()
-                            ),
-                        );
+                        diag::log_rt_event(excl_clock.diag_event(side_id, reason));
                         tel.set_error(format!("{reason}，自動重建串流以恢復精準相位..."));
                         tel.recoveries.fetch_add(1, Ordering::Relaxed);
                         tel.set_state(WorkerState::Recovering);
@@ -2148,17 +2469,24 @@ fn output_worker_loop(
                 (now + (padding as f64) / (out_sr as f64), true)
             };
 
-            // Minimum safe software ring headroom before entering Streaming (prevents ping-pong re-starve)
-            let render_period_ms = (stream.period_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
-            let render_buf_ms = (stream.buffer_frames as f64) * 1000.0 / (out_sr.max(1) as f64);
+            // Minimum safe software ring headroom before entering Streaming (prevents ping-pong re-starve
+            // and accounts for dynamic ASRC priming taps + real Shared padding to avoid Syncing livelock)
+            let render_period_ms = (stream.period_frames as f64) * 1000.0 / (out_sr as f64);
+            let render_buf_ms = (stream.buffer_frames as f64) * 1000.0 / (out_sr as f64);
             let fixed_overhead_ms = if stream.exclusive_active {
                 render_buf_ms + 0.5 * cur_cap_ms
             } else {
                 (render_buf_ms - render_period_ms).max(0.0) + 0.5 * cur_cap_ms
             };
-            let expected_ring_ms = (shared_target_ms - fixed_overhead_ms).max(8.0);
+            let actual_render_ms = if stream.exclusive_active {
+                render_buf_ms
+            } else {
+                (padding as f64) * 1000.0 / (out_sr as f64)
+            };
+            let effective_overhead_ms = fixed_overhead_ms.max(actual_render_ms + 0.5 * cur_cap_ms);
+            let expected_ring_ms = (shared_target_ms - effective_overhead_ms).max(8.0);
             let min_safe_ring = (((expected_ring_ms * 0.85) * 0.001 * (in_sr as f64)).round() as usize)
-                .max((expected_in.ceil() as usize) + 64);
+                .max((expected_in.ceil() as usize) + asrc_taps + 32);
 
             // Syncing phase: align directly to the single unified wall-clock acoustic timeline
             // AND guarantee calibrated hardware clock + safe ring headroom for exact zero-offset re-lock!
@@ -2174,28 +2502,28 @@ fn output_worker_loop(
                     0.0
                 };
 
-                let desired_excess =
-                    ((cur_lat_frames - target_frames - 16.0).max(0.0).round()) as usize;
-                let ring_after_skip = avail_ring.saturating_sub(desired_excess);
-
-                if clock_ready_for_sync
+                let sync_skip = if clock_ready_for_sync
                     && ring.is_producer_active()
                     && cap_origin != 0.0
-                    && cur_lat_frames >= target_frames + 16.0
-                    && ring_after_skip >= min_safe_ring
                 {
+                    compute_sync_exit_skip(cur_lat_frames, target_frames, avail_ring, min_safe_ring)
+                } else {
+                    None
+                };
+
+                if let Some(desired_excess) = sync_skip {
                     if desired_excess > 0 {
                         ring.skip_consumer(desired_excess);
                     }
                     stage_pos = 0;
                     stage_len = 0;
+                    delay_line.clear_keeping_delay();
                     // Preserve learned crystal drift ratio across micro-underrun re-sync!
                     asrc.reset_history_keep_ratio();
                     clock_ctrl.soft_reset(target_frames);
-                    // Prime 32-tap Kaiser Sinc history
-                    let mut prime = [0.0_f32; 32];
-                    let got = ring.pop_slice(&mut prime);
-                    for &s in &prime[..got] {
+                    // Prime variable-tap Kaiser Sinc history
+                    let got = ring.pop_slice(&mut prime_buf[..asrc_taps]);
+                    for &s in &prime_buf[..got] {
                         asrc.push_input(s);
                     }
                     fade.trigger_fade_in();
@@ -2214,12 +2542,12 @@ fn output_worker_loop(
                         if let Some(actual_sr) =
                             watchdog.observe_exclusive_write(now, frames_to_write as u64)
                         {
-                            let msg = format!(
-                                "{:?} Exclusive hardware cadence slipped during Syncing ({:.0} Hz vs expected {} Hz); auto-recovering",
-                                side, actual_sr, out_sr
-                            );
-                            log::warn!("{msg}");
-                            diag::log_event("WATCHDOG", &msg);
+                            diag::log_rt_event(RtDiagEvent::WatchdogSlip {
+                                side: side_id,
+                                during_syncing: true,
+                                actual_sr: actual_sr.round() as u32,
+                                expected_sr: out_sr,
+                            });
                             tel.set_error(format!(
                                 "獨佔硬體節拍異常 ({:.0} Hz)，自動重建串流中...",
                                 actual_sr
@@ -2230,21 +2558,18 @@ fn output_worker_loop(
                             break;
                         }
                     }
-                    let cur_overruns = ring.overrun_count();
-                    if cur_overruns != last_overrun_count || avail_ring > (in_sr as usize) / 2 {
+                    if avail_ring > (in_sr as usize) / 2 {
                         ring.clear_consumer();
                         stage_pos = 0;
                         stage_len = 0;
-                        last_overrun_count = ring.overrun_count();
+                        delay_line.clear_keeping_delay();
                         if now - last_overrun_log_qpc >= 2.0 {
                             last_overrun_log_qpc = now;
-                            diag::log_event(
-                                "SYNC",
-                                format!(
-                                    "{:?} cleared stale ring during Syncing (avail_ring={}f, overruns={})",
-                                    side, avail_ring, last_overrun_count
-                                ),
-                            );
+                            diag::log_rt_event(RtDiagEvent::SyncRingCleared {
+                                side: side_id,
+                                avail_ring: avail_ring as u32,
+                                overruns: ring.overrun_count(),
+                            });
                         }
                     }
                     tel.buffer_ms
@@ -2268,7 +2593,7 @@ fn output_worker_loop(
                 } else {
                     cur_avail_ring as f64
                 };
-                let max_skippable = cur_avail_ring.saturating_sub(min_safe_ring + 32);
+                let max_skippable = cur_avail_ring.saturating_sub(min_safe_ring + asrc_taps);
                 let drop_n = ((cur_lat_frames - target_frames - 16.0).max(0.0).round() as usize)
                     .min(max_skippable);
                 if drop_n > 0 {
@@ -2276,10 +2601,10 @@ fn output_worker_loop(
                 }
                 stage_pos = 0;
                 stage_len = 0;
+                delay_line.clear_keeping_delay();
                 asrc.reset_history_keep_ratio();
-                let mut prime = [0.0_f32; 32];
-                let got = ring.pop_slice(&mut prime);
-                for &s in &prime[..got] {
+                let got = ring.pop_slice(&mut prime_buf[..asrc_taps]);
+                for &s in &prime_buf[..got] {
                     asrc.push_input(s);
                 }
                 clock_ctrl.soft_reset(target_frames);
@@ -2292,7 +2617,7 @@ fn output_worker_loop(
             // Capture sawtooth, Render sawtooth, and L/R USB callback phase offsets ALL cancel out!
             let consumed_pos = (ring.total_read() as i64).wrapping_add(ring_offset) as f64
                 - ((stage_len - stage_pos) as f64)
-                - (15.5 - asrc.phase());
+                - (asrc_gd - asrc.phase());
             let mut exact_latency_frames = if cap_origin != 0.0 {
                 ((t_play_first - (cap_origin + consumed_pos / (in_sr as f64))) * (in_sr as f64))
                     .max(0.0)
@@ -2302,13 +2627,34 @@ fn output_worker_loop(
             };
 
             // Stage-2 Instant Phase Snap (dynamic 4..12 ms click-free Hann crossfade + storm breaker):
-            // If this channel was knocked > 5.5 ms behind the master timeline (e.g. +25 ms Apex/EAC
-            // freeze) for 3 consecutive callbacks, capture 4..12 ms of the old tail, snap read position
-            // straight to the aligned target timeline, and crossfade smoothly instead of waiting several
-            // seconds for ASRC drift pull-in!
+            // If this channel was knocked > 5.5 ms behind the master timeline for 3 consecutive callbacks,
+            // capture 4..12 ms (in OUTPUT domain!) of the old tail, jump straight to aligned target timeline,
+            // and crossfade smoothly. If > 6.0 ms AHEAD (e.g. asymmetric BT peer joined), re-sync swiftly!
             let lag_frames = exact_latency_frames - target_frames;
             let lag_ms = lag_frames * 1000.0 / (in_sr as f64);
             if !force_starve_now
+                && !xfader.is_active()
+                && ring.is_producer_active()
+                && cap_origin != 0.0
+                && lag_ms < -6.0
+            {
+                large_lag_streak = large_lag_streak.saturating_add(1);
+                if large_lag_streak >= 3 {
+                    // Re-sync swiftly (~50 ms) instead of crawling at -3500 ppm for 12+ seconds
+                    fade.snap_silent();
+                    synced = false;
+                    large_lag_streak = 0;
+                    tel.set_state(WorkerState::Syncing);
+                    if let Err(e) = write_silent_frames(&stream, frames_to_write as u32) {
+                        tel.set_error(e);
+                        tel.recoveries.fetch_add(1, Ordering::Relaxed);
+                        tel.set_state(WorkerState::Recovering);
+                        break;
+                    }
+                    excl_clock.record_submitted(frames_to_write as u64);
+                    continue;
+                }
+            } else if !force_starve_now
                 && !xfader.is_active()
                 && ring.is_producer_active()
                 && cap_origin != 0.0
@@ -2319,19 +2665,23 @@ fn output_worker_loop(
                 if large_lag_streak >= 3 {
                     let pre_snap_phase = asrc.phase();
                     let min_xf = ((out_sr as f64) * 0.004).round() as usize;
-                    let xf_len = ((lag_frames * 0.45).round() as usize)
-                        .clamp(min_xf, xfader.capacity())
-                        .min(xfader.capacity());
+                    let lag_out_frames = lag_frames * (out_sr as f64) / (in_sr as f64);
+                    let xf_len = ((lag_out_frames * 0.45).round() as usize)
+                        .clamp(min_xf, xfader.capacity());
                     let xf_in_est = ((xf_len as f64) * asrc.current_ratio()).ceil() as usize;
                     let avail_total_now = ring.available_read() + (stage_len - stage_pos);
-                    let est_desired_skip =
-                        compute_phase_snap_skip(lag_frames, xf_in_est as f64, pre_snap_phase);
+                    let est_desired_skip = compute_phase_snap_skip_taps(
+                        lag_frames,
+                        xf_in_est as f64,
+                        asrc_taps as f64,
+                        pre_snap_phase,
+                    );
                     if est_desired_skip >= 48
-                        && avail_total_now > xf_in_est + est_desired_skip + 32 + min_safe_ring
+                        && avail_total_now > xf_in_est + est_desired_skip + asrc_taps + min_safe_ring
                     {
                         let raw_read_before_xf =
                             (ring.total_read() as i64) - ((stage_len - stage_pos) as i64);
-                        let pop_xf = (xf_in_est + 64).min(stage_in.len());
+                        let pop_xf = (xf_in_est + asrc_taps + 32).min(stage_in.len());
                         let (got_xf, xf_starved) =
                             asrc.process_with(xfader.tail_buf_mut_len(xf_len), || {
                                 if stage_pos >= stage_len {
@@ -2351,9 +2701,12 @@ fn output_worker_loop(
                                 (ring.total_read() as i64) - ((stage_len - stage_pos) as i64);
                             let actual_xf_in =
                                 (raw_read_after_xf - raw_read_before_xf).max(0) as f64;
-                            let desired_skip =
-                                compute_phase_snap_skip(lag_frames, actual_xf_in, pre_snap_phase);
-                            // Advance directly to aligned target timeline (accounting for staged leftovers)
+                            let desired_skip = compute_phase_snap_skip_taps(
+                                lag_frames,
+                                actual_xf_in,
+                                asrc_taps as f64,
+                                pre_snap_phase,
+                            );
                             let staged_rem = stage_len - stage_pos;
                             if desired_skip <= staged_rem {
                                 stage_pos += desired_skip;
@@ -2365,22 +2718,21 @@ fn output_worker_loop(
                                 ring.skip_consumer(rem_skip.min(max_skip));
                             }
                             asrc.reset_history_keep_ratio();
-                            let mut prime = [0.0_f32; 32];
                             let mut p_idx = 0usize;
-                            while p_idx < 32 {
+                            while p_idx < asrc_taps {
                                 if stage_pos < stage_len {
-                                    prime[p_idx] = stage_in.as_slice()[stage_pos];
+                                    prime_buf[p_idx] = stage_in.as_slice()[stage_pos];
                                     stage_pos += 1;
                                     p_idx += 1;
                                 } else {
-                                    let n = ring.pop_slice(&mut prime[p_idx..]);
+                                    let n = ring.pop_slice(&mut prime_buf[p_idx..asrc_taps]);
                                     p_idx += n;
                                     if n == 0 {
                                         break;
                                     }
                                 }
                             }
-                            for &s in &prime[..p_idx] {
+                            for &s in &prime_buf[..p_idx] {
                                 asrc.push_input(s);
                             }
                             clock_ctrl.soft_reset(target_frames);
@@ -2389,20 +2741,13 @@ fn output_worker_loop(
                             let post_consumed = (ring.total_read() as i64)
                                 .wrapping_add(ring_offset) as f64
                                 - ((stage_len - stage_pos) as f64)
-                                - (15.5 - asrc.phase());
+                                - (asrc_gd - asrc.phase());
                             exact_latency_frames = ((t_play_first
                                 - (cap_origin + post_consumed / (in_sr as f64)))
                                 * (in_sr as f64))
                                 .max(0.0);
 
-                            // Snap-storm circuit breaker: 3 snaps within 4s indicates a broken
-                            // hardware/USB DMA cadence (e.g. usbaudio.sys slip) -> auto-recover!
                             if watchdog.record_snap(now) {
-                                log::warn!(
-                                    "{:?} phase-snap storm detected (exclusive={}); auto-recovering stream...",
-                                    side,
-                                    stream.exclusive_active
-                                );
                                 tel.set_error("偵測到異常時序漂移，自動重建音訊串流中...");
                                 tel.recoveries.fetch_add(1, Ordering::Relaxed);
                                 tel.set_state(WorkerState::Recovering);
@@ -2417,7 +2762,7 @@ fn output_worker_loop(
                 large_lag_streak = 0;
             }
 
-            // Pull resampled samples via 32-tap Kaiser ASRC (pop only what we need per chunk)
+            // Pull resampled samples via dynamic Kaiser ASRC (pop only what we need per chunk)
             if force_starve_now {
                 ring.clear_consumer();
                 stage_pos = stage_len;
@@ -2439,43 +2784,29 @@ fn output_worker_loop(
             });
 
             if hit_starve {
-                // Click-free micro ramp-down on the last valid samples before silence tail
-                let ramp_len = generated.min(96);
-                let ramp_start = generated - ramp_len;
-                for k in 0..ramp_len {
-                    let t = (k as f32) / (ramp_len as f32);
-                    let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-                    out_slice[ramp_start + k] *= w;
-                }
                 out_slice[generated..].fill(0.0);
                 if fade.state() == FadeState::Active && ring.is_producer_active() {
                     let new_und = tel.underruns.fetch_add(1, Ordering::Relaxed) + 1;
                     if !force_starve_now {
                         if let Some(new_hr) = params.record_real_starve(now) {
-                            diag::log_event(
-                                "SYNC",
-                                format!(
-                                    "Adaptive headroom increased to +{new_hr:.1} ms after recurring underruns"
-                                ),
-                            );
+                            diag::log_rt_event(RtDiagEvent::AdaptiveHeadroomChanged {
+                                new_ms_x10: (new_hr * 10.0).round() as u32,
+                                increased: true,
+                            });
                         }
                         if now - last_starve_log_qpc >= 5.0 {
                             last_starve_log_qpc = now;
-                            diag::log_event(
-                                "UNDERRUN",
-                                format!(
-                                    "{:?} underrun #{new_und} (avail_ring={}f, target={:.1}ms, headroom=+{:.1}ms)",
-                                    side,
-                                    avail_ring,
-                                    shared_target_ms,
-                                    params.adaptive_headroom_ms.load()
-                                ),
-                            );
+                            diag::log_rt_event(RtDiagEvent::Underrun {
+                                side: side_id,
+                                count: new_und,
+                                avail_ring: avail_ring as u32,
+                                target_ms_x10: (shared_target_ms * 10.0).round() as u32,
+                                headroom_ms_x10: (params.adaptive_headroom_ms.load() * 10.0).round() as u32,
+                            });
                         }
                     }
                 }
                 // Preserve learned crystal drift (`soft_reset`), re-enter Syncing cleanly.
-                // Note: `fade.snap_silent()` runs right AFTER writing this smoothly ramped buffer!
                 clock_ctrl.soft_reset(target_frames);
                 synced = false;
                 tel.set_state(WorkerState::Syncing);
@@ -2538,13 +2869,26 @@ fn output_worker_loop(
 
             let ch_count = (stream.format.channels as usize).min(frame_scratch.len());
             let mut peak = 0.0_f32;
+            let starve_ramp_len = if hit_starve { generated.min(96) } else { 0 };
+            let starve_ramp_start = generated.saturating_sub(starve_ramp_len);
 
             for (i, &raw_sample) in out_slice.iter().enumerate() {
                 let blended = xfader.process(raw_sample);
                 let delayed = delay_line.process(blended, delay_samples);
                 let g = gain_smoother.next(target_gain);
                 let env = fade.next_gain();
-                let final_s = soft_clip(delayed * g * env * invert_sign);
+                // Apply starvation ramp-down AFTER crossfader & delay so even mid-crossfade starves are click-free
+                let starve_w = if hit_starve && i >= starve_ramp_start {
+                    if i >= generated || starve_ramp_len == 0 {
+                        0.0
+                    } else {
+                        let t = ((i - starve_ramp_start) as f32) / (starve_ramp_len as f32);
+                        0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+                    }
+                } else {
+                    1.0
+                };
+                let final_s = soft_clip(delayed * g * env * invert_sign * starve_w);
                 let abs_s = final_s.abs();
                 if abs_s > peak {
                     peak = abs_s;
@@ -2569,17 +2913,17 @@ fn output_worker_loop(
             excl_clock.record_submitted(frames_to_write as u64);
 
             // Monitor actual Exclusive hardware delivery cadence: catches silent usbaudio.sys
-            // event-period slips (e.g. 5 ms -> 6+ ms with S_OK) and auto-recovers cleanly!
+            // event-period slips and auto-recovers cleanly!
             if stream.exclusive_active {
                 if let Some(actual_sr) =
                     watchdog.observe_exclusive_write(now, frames_to_write as u64)
                 {
-                    let msg = format!(
-                        "{:?} Exclusive hardware cadence slipped ({:.0} Hz vs expected {} Hz); auto-recovering",
-                        side, actual_sr, out_sr
-                    );
-                    log::warn!("{msg}");
-                    diag::log_event("WATCHDOG", &msg);
+                    diag::log_rt_event(RtDiagEvent::WatchdogSlip {
+                        side: side_id,
+                        during_syncing: false,
+                        actual_sr: actual_sr.round() as u32,
+                        expected_sr: out_sr,
+                    });
                     tel.set_error(format!(
                         "獨佔硬體節拍異常 ({:.0} Hz)，自動重建串流中...",
                         actual_sr
@@ -2594,25 +2938,26 @@ fn output_worker_loop(
             if now - last_decay_check_qpc >= 5.0 {
                 last_decay_check_qpc = now;
                 if let Some(new_hr) = params.maybe_decay_adaptive_headroom(now) {
-                    diag::log_event(
-                        "SYNC",
-                        format!("Adaptive headroom decayed to +{new_hr:.1} ms after quiet period"),
-                    );
+                    diag::log_rt_event(RtDiagEvent::AdaptiveHeadroomChanged {
+                        new_ms_x10: (new_hr * 10.0).round() as u32,
+                        increased: false,
+                    });
                 }
             }
 
             // Now that the smoothly ramped silence tail has been submitted, lock envelope strictly at 0.0
-            // so the post-underrun fade-in starts cleanly from 0.000 with zero pop!
+            // and clear stale delay samples so post-underrun fade-in starts cleanly with zero pop!
             if hit_starve {
                 fade.snap_silent();
                 xfader.cancel();
+                delay_line.clear_keeping_delay();
                 large_lag_streak = 0;
             }
 
-            // Smooth peak decay for UI meter
+            // Smooth peak decay for UI meter (flush tiny values to 0.0 to avoid subnormals)
             let prev_peak = tel.peak_level.load();
             let decayed = (prev_peak * 0.85).max(peak);
-            tel.peak_level.store(decayed);
+            tel.peak_level.store(if decayed < 1e-6 { 0.0 } else { decayed });
         }
 
         // Escalate repeated severe Exclusive driver faults (2 within 60s) OR sustained DMA underrun
@@ -2628,12 +2973,12 @@ fn output_worker_loop(
             exclusive_dma_counts_storm && dma_reset_storm.record_reset(now_exit);
         if severe_escalate || dma_storm_escalate {
             params.downgrade_output_mode_tier(OutputModeTier::SharedLowLatency);
-            let msg = format!(
-                "{:?} Exclusive mode hit repeated instability (severe={}, dma_storm={}); engaging coordinated Low-Latency Shared fallback for both L & R",
-                side, severe_escalate, dma_storm_escalate
-            );
-            log::warn!("{msg}");
-            diag::log_event("MODE", &msg);
+            diag::log_rt_event(RtDiagEvent::ModeDowngrade {
+                side: side_id,
+                tier: OutputModeTier::SharedLowLatency as u8,
+                severe: severe_escalate,
+                dma_storm: dma_storm_escalate,
+            });
             tel.set_error("獨佔模式反覆時序異常，已同步將左右聲道安全切換至共用低延遲模式");
         }
 
@@ -2660,14 +3005,22 @@ fn output_worker_loop(
     }
 }
 
-/// Exact sample-skip arithmetic for Stage-2 Instant Phase Snap:
-/// Accounts for actual input samples consumed during the old-tail crossfade render,
-/// the 32-sample ASRC priming window, and the pre-snap fractional ASRC phase.
+/// Exact sample-skip arithmetic for Stage-2 Instant Phase Snap (variable ASRC taps):
 #[inline]
-fn compute_phase_snap_skip(lag_frames: f64, actual_xf_in: f64, pre_snap_phase: f64) -> usize {
-    (lag_frames - actual_xf_in - 32.0 + pre_snap_phase)
+fn compute_phase_snap_skip_taps(
+    lag_frames: f64,
+    actual_xf_in: f64,
+    asrc_taps: f64,
+    pre_snap_phase: f64,
+) -> usize {
+    (lag_frames - actual_xf_in - asrc_taps + pre_snap_phase)
         .max(0.0)
         .round() as usize
+}
+
+#[inline]
+fn compute_phase_snap_skip(lag_frames: f64, actual_xf_in: f64, pre_snap_phase: f64) -> usize {
+    compute_phase_snap_skip_taps(lag_frames, actual_xf_in, 32.0, pre_snap_phase)
 }
 
 #[inline]
@@ -2813,15 +3166,36 @@ impl ExclusiveClockTracker {
         has_hw_clock: bool,
         initial_submitted_frames: u64,
     ) -> Self {
+        Self::new_with_offset(
+            buffer_frames,
+            out_sr,
+            has_hw_clock,
+            initial_submitted_frames,
+            0.0,
+        )
+    }
+
+    fn new_with_offset(
+        buffer_frames: u32,
+        out_sr: u32,
+        has_hw_clock: bool,
+        initial_submitted_frames: u64,
+        pre_start_played_offset_sec: f64,
+    ) -> Self {
         let sr = (out_sr.max(1)) as f64;
         let buf_sec = (buffer_frames.max(1) as f64) / sr;
+        let has_pre_offset = pre_start_played_offset_sec > 1.0;
         Self {
             buf_sec,
             out_sr: sr,
             has_hw_clock,
             total_submitted_frames: initial_submitted_frames,
-            played_origin_offset: 0.0,
-            played_origin_checked: false,
+            played_origin_offset: if has_pre_offset {
+                pre_start_played_offset_sec
+            } else {
+                0.0
+            },
+            played_origin_checked: has_pre_offset,
             hw_origin: 0.0,
             hw_origin_initialized: false,
             wall_origin: 0.0,
@@ -2860,16 +3234,45 @@ impl ExclusiveClockTracker {
         }
     }
 
-    fn diag_summary(&self) -> String {
-        format!(
-            "played={:.3}s prev={:.3}s sub={:.3}s q={:.2}ms base={:.2}ms pre_dma={}",
-            self.last_played_sec,
-            self.prev_played_sec,
-            self.last_submitted_sec,
-            self.last_queued_sec * 1000.0,
-            self.baseline_queued_sec * 1000.0,
-            self.saw_pre_dma_tick
-        )
+    fn diag_event(&self, side: u8, reason: &'static str) -> RtDiagEvent {
+        RtDiagEvent::ExclusiveDiscontinuity {
+            side,
+            reason,
+            played_ms: (self.last_played_sec.max(0.0) * 1000.0).round() as u64,
+            prev_ms: (self.prev_played_sec.max(0.0) * 1000.0).round() as u64,
+            sub_ms: (self.last_submitted_sec.max(0.0) * 1000.0).round() as u64,
+            q_ms_x100: (self.last_queued_sec * 100_000.0).round() as i32,
+            base_ms_x100: (self.baseline_queued_sec * 100_000.0).round() as i32,
+            pre_dma: self.saw_pre_dma_tick,
+        }
+    }
+
+    fn observe_status(
+        &mut self,
+        now: f64,
+        dt: f64,
+        reading: HwClockReading,
+    ) -> ExclusiveClockSample {
+        match reading {
+            HwClockReading::Valid(p, q) => self.observe(now, dt, Some((p, q))),
+            HwClockReading::PreDmaZero if self.has_hw_clock && !self.hw_origin_initialized => {
+                // Pre-DMA zero tick: wait for hardware DMA to begin without disabling has_hw_clock!
+                self.prev_played_sec = 0.0;
+                self.has_prev_played = true;
+                self.saw_pre_dma_tick = true;
+                self.last_played_sec = 0.0;
+                self.stale_clock_streak = self.stale_clock_streak.saturating_add(1);
+                if self.stale_clock_streak >= 8 {
+                    ExclusiveClockSample::HardwareDiscontinuity("硬體時鐘未啟動")
+                } else {
+                    ExclusiveClockSample::Locked {
+                        t_play_first: now + self.buf_sec,
+                        ready_for_sync: false,
+                    }
+                }
+            }
+            _ => self.observe(now, dt, None),
+        }
     }
 
     fn observe(&mut self, now: f64, dt: f64, hw_pos: Option<(f64, f64)>) -> ExclusiveClockSample {
@@ -2909,6 +3312,13 @@ impl ExclusiveClockTracker {
 
         let Some((raw_played_sec, qpc_sec)) = hw_pos.filter(|&(_, qpc)| (qpc - now).abs() < 0.050)
         else {
+            if self.calibrated {
+                if let Some((_, qpc)) = hw_pos {
+                    if (qpc - now).abs() >= 0.050 {
+                        return ExclusiveClockSample::HardwareDiscontinuity("硬體時鐘時間戳偏移");
+                    }
+                }
+            }
             self.missing_clock_streak = self.missing_clock_streak.saturating_add(1);
             if dt > self.buf_sec * 1.85 {
                 return ExclusiveClockSample::HardwareDiscontinuity("獨佔排程漏幀");
@@ -3186,7 +3596,7 @@ impl StreamHealthWatchdog {
         let rel_err = (actual_sr - self.expected_sr).abs() / self.expected_sr;
         self.cadence_win_start = now;
         self.cadence_win_frames = 0;
-        if rel_err > 0.025 {
+        if rel_err > 0.010 {
             self.bad_cadence_windows = self.bad_cadence_windows.saturating_add(1);
             if self.bad_cadence_windows >= 2 {
                 return Some(actual_sr);
@@ -3292,17 +3702,19 @@ fn wait_for_retry_or_hotplug(params: &LiveParams, shutdown: &AtomicBool, max_ms:
     let start_hp = params.hotplug_epoch.load(Ordering::Acquire);
     let start_cfg = params.config_epoch.load(Ordering::Acquire);
     let start_mode = params.mode_epoch.load(Ordering::Acquire);
+    let start_run = params.run_epoch.load(Ordering::Acquire);
     let mut waited = 0u64;
     while waited < max_ms {
         if shutdown.load(Ordering::Acquire)
             || !params.running.load(Ordering::Acquire)
+            || params.run_epoch.load(Ordering::Acquire) != start_run
             || params.hotplug_epoch.load(Ordering::Acquire) != start_hp
             || params.config_epoch.load(Ordering::Acquire) != start_cfg
             || params.mode_epoch.load(Ordering::Acquire) != start_mode
         {
             return;
         }
-        let step = 25u64.min(max_ms - waited);
+        let step = 15u64.min(max_ms - waited);
         thread::sleep(Duration::from_millis(step));
         waited += step;
     }
@@ -4353,5 +4765,101 @@ mod tests {
             assert_eq!(ah.maybe_decay(t), Some(expected));
         }
         assert_eq!(ah.maybe_decay(t + 300.0), None);
+    }
+
+    #[test]
+    fn atomic_adaptive_headroom_coalesces_escalates_and_decays_lock_free() {
+        let ah = AtomicAdaptiveHeadroom::new();
+        assert_eq!(ah.record_starve(10.000), None);
+        assert_eq!(ah.record_starve(10.002), None); // coalesced
+        assert_eq!(ah.record_starve(30.0), Some(3.0));
+        assert_eq!(ah.record_starve(50.0), None);
+        assert_eq!(ah.record_starve(70.0), Some(6.0));
+        assert_eq!(ah.record_starve(90.0), None);
+        assert_eq!(ah.record_starve(110.0), Some(9.0));
+        assert_eq!(ah.record_starve(130.0), None);
+        assert_eq!(ah.record_starve(150.0), None);
+        assert_eq!(ah.maybe_decay(449.0), None);
+        assert_eq!(ah.maybe_decay(450.0), Some(8.0));
+        assert_eq!(ah.reset(), 0.0);
+        assert_eq!(ah.maybe_decay(1000.0), None);
+    }
+
+    #[test]
+    fn capture_format_state_packs_atomically_without_tearing() {
+        let cfg = AppConfig::default();
+        let params = LiveParams::from_config(&cfg);
+        assert_eq!(params.load_capture_format(), (48_000, 0));
+        params.store_capture_sample_rate(48_000);
+        assert_eq!(params.load_capture_format(), (48_000, 0));
+        params.store_capture_sample_rate(96_000);
+        assert_eq!(params.load_capture_format(), (96_000, 1));
+    }
+
+    #[test]
+    fn exclusive_clock_tracker_cumulative_uptime_pre_offset_avoids_phase_split() {
+        let mut trk = ExclusiveClockTracker::new_with_offset(240, 48_000, true, 240, 500.0);
+        let t0 = 100.0_f64;
+        // Pre-DMA at 500.000 s -> offset=500.0, played=0.0
+        assert!(matches!(
+            trk.observe(t0 + 0.0001, 0.0005, Some((500.0, t0 + 0.0001))),
+            ExclusiveClockSample::Locked { ready_for_sync: false, .. }
+        ));
+        trk.record_submitted(240);
+        for k in 1..=3u64 {
+            let played = (k as f64) * 0.005 + 0.0002;
+            let res = trk.observe(t0 + played, 0.005, Some((500.0 + played, t0 + played)));
+            assert!(matches!(res, ExclusiveClockSample::Locked { .. }));
+            trk.record_submitted(240);
+        }
+        assert!((trk.baseline_queued_sec().unwrap() - 0.0048).abs() < 0.0002);
+    }
+
+    #[test]
+    fn capture_period_tracker_completes_warmup_even_with_persistent_discontinuity() {
+        let mut trk = CapturePeriodTracker::new();
+        let mut t = 1.0_f64;
+        for _ in 0..8 {
+            t += 0.020;
+            trk.observe(960, 48_000, t, true);
+        }
+        assert!(trk.is_ready(), "Persistent discontinuity must not lock out warmup forever");
+        assert!((trk.confirmed_ms() - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sync_exit_plan_prevents_shared_standard_livelock() {
+        // Previously livelocked when desired_excess left ring_after_skip = 928 < min_safe_ring = 959
+        let skip = compute_sync_exit_skip(2400.0, 1920.0, 1200, 959);
+        assert_eq!(skip, Some(241), "Must clamp skip to avail_ring - min_safe_ring instead of livelocking");
+        assert_eq!(compute_sync_exit_skip(1900.0, 1920.0, 1200, 959), None);
+        assert_eq!(compute_sync_exit_skip(2400.0, 1920.0, 800, 959), None);
+    }
+
+    #[test]
+    fn alternating_test_tone_ramps_smoothly_without_clicks() {
+        let mut l = vec![0.0_f32; 96_000];
+        let mut r = vec![0.0_f32; 96_000];
+        let (mut pl, mut pr, mut t) = (0.0, 0.0, 0.0);
+        let mut pink = PinkNoiseGen::new();
+        fill_test_tone(
+            &mut l,
+            &mut r,
+            48_000.0,
+            TestToneMode::Alternating,
+            &mut pl,
+            &mut pr,
+            &mut t,
+            &mut pink,
+        );
+        let mut max_step = 0.0_f32;
+        for i in 1..l.len() {
+            max_step = max_step.max((l[i] - l[i - 1]).abs());
+            max_step = max_step.max((r[i] - r[i - 1]).abs());
+        }
+        assert!(
+            max_step < 0.03,
+            "Alternating test tone must ramp smoothly without clicks, got max step {max_step}"
+        );
     }
 }

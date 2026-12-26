@@ -4,19 +4,141 @@ mod audio;
 mod config;
 mod ui;
 
-use crate::ui::tray::generate_app_icon_rgba;
+use crate::audio::wasapi::OwnedHandle;
+use crate::ui::tray::{generate_app_icon_rgba, restore_win32_window};
 use crate::ui::window::TrueStereoApp;
 use egui::IconData;
+use windows::core::w;
+use windows::Win32::Foundation::{BOOL, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM};
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW};
+
+fn attach_parent_console() {
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+unsafe extern "system" fn find_existing_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title.starts_with("True Stereo —") {
+            let out = lparam.0 as *mut isize;
+            *out = hwnd.0 as isize;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+fn acquire_single_instance_or_focus_existing() -> Option<OwnedHandle> {
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\TrueStereo_SingleInstance_Mutex_v1"))
+            .ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let mut found: isize = 0;
+            let _ = EnumWindows(
+                Some(find_existing_window_cb),
+                LPARAM(&mut found as *mut isize as isize),
+            );
+            if found != 0 {
+                restore_win32_window(found);
+            }
+            drop(OwnedHandle(handle));
+            return None;
+        }
+        Some(OwnedHandle(handle))
+    }
+}
+
+fn validate_cli_args(args: &[String]) -> Result<(), String> {
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list-devices" | "--probe-engine" | "--exclusive" | "--ultra-low"
+            | "--minimized" | "--help" | "-h" => {}
+            "--inject-stall" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        for part in next.split(',') {
+                            if part.trim().parse::<u32>().is_err() {
+                                return Err(format!("無效的 --inject-stall 數值: {part}"));
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            arg if arg.starts_with("--inject-stall=") => {
+                let val = &arg["--inject-stall=".len()..];
+                for part in val.split(',') {
+                    if part.trim().parse::<u32>().is_err() {
+                        return Err(format!("無效的 --inject-stall 數值: {part}"));
+                    }
+                }
+            }
+            "--inject-side" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("--inject-side 缺少參數 (left|right)".to_string());
+                };
+                if parse_side(next).is_none() {
+                    return Err(format!("無效的 --inject-side 參數: {next}"));
+                }
+                i += 1;
+            }
+            arg if arg.starts_with("--inject-side=") => {
+                let val = &arg["--inject-side=".len()..];
+                if parse_side(val).is_none() {
+                    return Err(format!("無效的 --inject-side 參數: {val}"));
+                }
+            }
+            "--duration" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("--duration 缺少秒數".to_string());
+                };
+                if next.parse::<u32>().is_err() {
+                    return Err(format!("無效的 --duration 數值: {next}"));
+                }
+                i += 1;
+            }
+            arg if arg.starts_with("--duration=") => {
+                let val = &arg["--duration=".len()..];
+                if val.parse::<u32>().is_err() {
+                    return Err(format!("無效的 --duration 數值: {val}"));
+                }
+            }
+            other => return Err(format!("未知的命令列參數: {other}")),
+        }
+        i += 1;
+    }
+    Ok(())
+}
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        attach_parent_console();
+        println!("True Stereo v{}\nUsage: true-stereo.exe [--minimized] [--list-devices] [--probe-engine [--exclusive] [--ultra-low] [--inject-stall MS[,MS]] [--inject-side left|right] [--duration SEC]]", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Err(err) = validate_cli_args(&args) {
+        attach_parent_console();
+        eprintln!("Error: {err}");
+        eprintln!("Use --help to list supported arguments.");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--list-devices") {
+        attach_parent_console();
         print_devices_cli();
         return Ok(());
     }
     if args.iter().any(|a| a == "--probe-engine") {
+        attach_parent_console();
         let exclusive = args.iter().any(|a| a == "--exclusive");
         let ultra_low = args.iter().any(|a| a == "--ultra-low");
         let probe_opts = parse_probe_options(&args);
@@ -24,12 +146,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let Some(_instance_guard) = acquire_single_instance_or_focus_existing() else {
+        return Ok(());
+    };
+
+    crate::audio::diag::init();
     crate::audio::diag::log_event(
         "APP",
         format!("True Stereo v{} started", env!("CARGO_PKG_VERSION")),
     );
 
-    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let cfg = crate::config::AppConfig::load();
+    let start_minimized = args.iter().any(|a| a == "--minimized") || cfg.start_minimized;
 
     let (rgba, width, height) = generate_app_icon_rgba();
     let icon = IconData {
@@ -43,6 +171,7 @@ fn main() -> eframe::Result<()> {
             .with_title("True Stereo — 雙設備原生級立體聲聚合引擎")
             .with_inner_size([780.0, 650.0])
             .with_min_inner_size([680.0, 540.0])
+            .with_visible(!start_minimized)
             .with_icon(icon),
         ..Default::default()
     };
@@ -326,5 +455,26 @@ mod tests {
         assert_eq!(opts.inject_stalls_ms, vec![10]);
         assert_eq!(opts.inject_side, StereoSide::Right);
         assert_eq!(opts.duration_secs, None);
+    }
+
+    #[test]
+    fn validate_cli_args_rejects_unknown_flags_and_bad_values() {
+        let ok: Vec<String> = ["true-stereo", "--minimized", "--probe-engine", "--duration=10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(validate_cli_args(&ok).is_ok());
+
+        let bad_flag: Vec<String> = ["true-stereo", "--bogus"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(validate_cli_args(&bad_flag).is_err());
+
+        let bad_num: Vec<String> = ["true-stereo", "--duration", "abc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(validate_cli_args(&bad_num).is_err());
     }
 }

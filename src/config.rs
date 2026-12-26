@@ -164,29 +164,72 @@ impl AppConfig {
             .map(|dirs| dirs.config_dir().join("config.toml"))
     }
 
+    pub fn sanitize(&mut self) {
+        let clean = |v: f32, default: f32, lo: f32, hi: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                default
+            }
+        };
+        self.master_trim_db = clean(self.master_trim_db, 0.0, -24.0, 6.0);
+        self.left_trim_db = clean(self.left_trim_db, 0.0, -12.0, 12.0);
+        self.right_trim_db = clean(self.right_trim_db, 0.0, -12.0, 12.0);
+        self.left_delay_ms = clean(self.left_delay_ms, 0.0, 0.0, 250.0);
+        self.right_delay_ms = clean(self.right_delay_ms, 0.0, 0.0, 250.0);
+    }
+
     pub fn load() -> Self {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        match fs::read_to_string(&path) {
+        let mut cfg = match fs::read_to_string(&path) {
             Ok(content) => toml::from_str(&content).unwrap_or_else(|err| {
                 log::warn!("Failed to parse config at {:?}: {}; using defaults", path, err);
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        cfg.sanitize();
+        cfg
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let serialized =
+            toml::to_string_pretty(&sanitized).map_err(|e| format!("toml serialize failed: {e}"))?;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .map_err(|e| format!("create temp config failed: {e}"))?;
+            file.write_all(serialized.as_bytes())
+                .map_err(|e| format!("write temp config failed: {e}"))?;
+            let _ = file.sync_all();
+        }
+        if fs::rename(&tmp_path, path).is_err() {
+            // Windows rename may fail if target is temporarily locked or across volumes; remove & retry
+            let _ = fs::remove_file(path);
+            if let Err(e) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                fs::write(path, serialized).map_err(|e2| format!("write config failed: {e}; {e2}"))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = Self::config_path() else {
             return Err("Unable to determine Windows AppData config directory".to_string());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
-        }
-        let serialized = toml::to_string_pretty(self).map_err(|e| format!("toml serialize failed: {e}"))?;
-        fs::write(&path, serialized).map_err(|e| format!("write config failed: {e}"))?;
-        Ok(())
+        self.save_to_path(&path)
     }
 }
 
@@ -196,9 +239,18 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_WRITE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
 
     let subkey: Vec<u16> = OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
         .encode_wide()
@@ -211,20 +263,24 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
 
     unsafe {
         let mut hkey = HKEY::default();
-        let status = RegOpenKeyExW(
+        let status = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
+            None,
+            REG_OPTION_NON_VOLATILE,
             KEY_WRITE,
+            None,
             &mut hkey,
+            None,
         );
         if status.is_err() {
-            return Err(format!("RegOpenKeyExW failed: {:?}", status));
+            return Err(format!("RegCreateKeyExW failed: {:?}", status));
         }
+        let _guard = RegKeyGuard(hkey);
 
-        let result = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("current_exe failed: {e}"))?;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
             let cmd = format!("\"{}\" --minimized", exe.display());
             let wide: Vec<u16> = OsStr::new(&cmd)
                 .encode_wide()
@@ -254,10 +310,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
             } else {
                 Ok(())
             }
-        };
-
-        let _ = RegCloseKey(hkey);
-        result
+        }
     }
 }
 
@@ -296,5 +349,32 @@ mod tests {
         let legacy: AppConfig = toml::from_str(legacy_toml).expect("legacy deserialize");
         assert!(legacy.swap_lr);
         assert!(!legacy.exclusive_mode);
+    }
+
+    #[test]
+    fn config_sanitize_and_atomic_save_clean_invalid_floats() {
+        let mut cfg = AppConfig::default();
+        cfg.master_trim_db = f32::NAN;
+        cfg.left_trim_db = f32::INFINITY;
+        cfg.right_trim_db = -50.0;
+        cfg.left_delay_ms = -10.0;
+        cfg.right_delay_ms = 999.0;
+        cfg.sanitize();
+        assert_eq!(cfg.master_trim_db, 0.0);
+        assert_eq!(cfg.left_trim_db, 0.0);
+        assert_eq!(cfg.right_trim_db, -12.0);
+        assert_eq!(cfg.left_delay_ms, 0.0);
+        assert_eq!(cfg.right_delay_ms, 250.0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "true_stereo_cfg_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        cfg.save_to_path(&path).expect("atomic save");
+        let content = fs::read_to_string(&path).expect("read saved");
+        let parsed: AppConfig = toml::from_str(&content).expect("parse saved");
+        assert_eq!(parsed.right_delay_ms, 250.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

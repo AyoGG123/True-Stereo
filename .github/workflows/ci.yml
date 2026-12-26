@@ -19,6 +19,9 @@ jobs:
       - name: Cache Cargo registry and build
         uses: Swatinem/rust-cache@v2
 
+      - name: Strict compiler warning check
+        run: cargo rustc -- -D warnings
+
       - name: Run unit tests
         run: cargo test --verbose
 

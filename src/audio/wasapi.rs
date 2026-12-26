@@ -5,7 +5,7 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_EnumeratorName, DEVPKEY_Device_InstanceId,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock,
@@ -33,12 +33,54 @@ fn format_wasapi_err(ctx: &str, err: windows::core::Error) -> String {
 }
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+use std::time::{Duration, Instant};
 
-/// RAII wrapper for COM initialization on worker threads.
+/// RAII wrapper ensuring `HANDLE` is closed strictly AFTER any COM objects referencing it drop.
+pub struct OwnedHandle(pub HANDLE);
+
+impl OwnedHandle {
+    #[inline]
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for `CoTaskMemFree` on `WAVEFORMATEX*` returned by `GetMixFormat`.
+struct CoTaskMemGuard(*mut WAVEFORMATEX);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 as *const _));
+            }
+        }
+    }
+}
+
+/// Distinguishes valid hardware clock readings from pre-DMA zero ticks and actual COM failures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HwClockReading {
+    Valid(f64, f64),
+    PreDmaZero,
+    Unavailable,
+}
+
+/// RAII wrapper for COM initialization on worker or UI threads.
 pub struct ComGuard {
     should_uninit: bool,
 }
@@ -47,6 +89,15 @@ impl ComGuard {
     pub fn init_mta() -> Self {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    pub fn init_sta_or_existing() -> Self {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             Self {
                 should_uninit: hr.is_ok(),
             }
@@ -133,6 +184,7 @@ impl AudioDeviceInfo {
 pub enum SampleFormat {
     F32,
     I16,
+    I24,
     I32,
 }
 
@@ -141,6 +193,7 @@ pub struct StreamFormat {
     pub sample_rate: u32,
     pub channels: u16,
     pub bits_per_sample: u16,
+    pub valid_bits_per_sample: u16,
     pub block_align: u16,
     pub sample_format: SampleFormat,
 }
@@ -357,24 +410,57 @@ pub fn resolve_bound_device(
 }
 
 unsafe fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<StreamFormat, String> {
-    let base = *wf;
+    if wf.is_null() {
+        return Err("WAVEFORMATEX 指標為空".to_string());
+    }
+    let base = std::ptr::read_unaligned(wf);
+    let n_channels = base.nChannels;
+    let n_block_align = base.nBlockAlign;
+    let n_samples_per_sec = base.nSamplesPerSec;
+    let w_bits = base.wBitsPerSample;
+    let cb_size = base.cbSize;
+    if n_channels == 0 || n_block_align == 0 || n_samples_per_sec == 0 {
+        return Err(format!(
+            "無效的音訊格式參數: ch={n_channels}, align={n_block_align}, sr={n_samples_per_sec}"
+        ));
+    }
     let format_tag = base.wFormatTag as u32;
+    let mut valid_bits = w_bits;
     let sample_format = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
+        if w_bits != 32 {
+            return Err(format!("不支援的 IEEE Float 位元深度: {w_bits}"));
+        }
         SampleFormat::F32
     } else if format_tag == WAVE_FORMAT_PCM {
-        match base.wBitsPerSample {
+        match w_bits {
             16 => SampleFormat::I16,
+            24 => SampleFormat::I24,
             32 => SampleFormat::I32,
             other => return Err(format!("不支援的 PCM 位元深度: {other}")),
         }
     } else if format_tag == WAVE_FORMAT_EXTENSIBLE {
-        let ext = *(wf as *const WAVEFORMATEXTENSIBLE);
+        if cb_size < 22 {
+            return Err(format!(
+                "WAVEFORMATEXTENSIBLE cbSize 過小 ({cb_size} < 22)"
+            ));
+        }
+        let ext = std::ptr::read_unaligned(wf as *const WAVEFORMATEXTENSIBLE);
+        let vb = ext.Samples.wValidBitsPerSample;
+        if vb > 0 && vb <= w_bits {
+            valid_bits = vb;
+        }
         let sub = ext.SubFormat;
         if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            if w_bits != 32 {
+                return Err(format!(
+                    "不支援的 Extensible Float 位元深度: {w_bits}"
+                ));
+            }
             SampleFormat::F32
         } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
-            match base.wBitsPerSample {
+            match w_bits {
                 16 => SampleFormat::I16,
+                24 => SampleFormat::I24,
                 32 => SampleFormat::I32,
                 other => return Err(format!("不支援的 Extensible PCM 位元深度: {other}")),
             }
@@ -386,15 +472,17 @@ unsafe fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<StreamFormat, Stri
     };
 
     Ok(StreamFormat {
-        sample_rate: base.nSamplesPerSec,
-        channels: base.nChannels,
-        bits_per_sample: base.wBitsPerSample,
-        block_align: base.nBlockAlign,
+        sample_rate: n_samples_per_sec,
+        channels: n_channels,
+        bits_per_sample: w_bits,
+        valid_bits_per_sample: valid_bits,
+        block_align: n_block_align,
         sample_format,
     })
 }
 
 /// Read an interleaved raw WASAPI sample at `(frame_idx, ch_idx)` as normalized `f32` (`-1.0..1.0`).
+/// Uses unaligned loads and guards against null pointers / zero-sized formats.
 #[inline]
 pub unsafe fn read_raw_sample(
     data: *const u8,
@@ -402,16 +490,39 @@ pub unsafe fn read_raw_sample(
     frame_idx: usize,
     ch_idx: usize,
 ) -> f32 {
+    if data.is_null() || fmt.channels == 0 || fmt.block_align == 0 {
+        return 0.0;
+    }
     let ch = ch_idx.min((fmt.channels as usize).saturating_sub(1));
     let frame_ptr = data.add(frame_idx * fmt.block_align as usize);
     match fmt.sample_format {
-        SampleFormat::F32 => *(frame_ptr as *const f32).add(ch),
-        SampleFormat::I16 => (*(frame_ptr as *const i16).add(ch)) as f32 / 32768.0,
-        SampleFormat::I32 => (*(frame_ptr as *const i32).add(ch)) as f32 / 2_147_483_648.0,
+        SampleFormat::F32 => {
+            let v = std::ptr::read_unaligned((frame_ptr as *const f32).add(ch));
+            if v.is_finite() { v } else { 0.0 }
+        }
+        SampleFormat::I16 => {
+            let v = std::ptr::read_unaligned((frame_ptr as *const i16).add(ch));
+            (v as f32) / 32768.0
+        }
+        SampleFormat::I24 => {
+            let p = frame_ptr.add(ch * 3);
+            let b0 = *p as i32;
+            let b1 = (*p.add(1) as i32) << 8;
+            let b2 = ((*p.add(2) as i8) as i32) << 16;
+            ((b0 | b1 | b2) as f32) / 8_388_608.0
+        }
+        SampleFormat::I32 => {
+            let mut v = std::ptr::read_unaligned((frame_ptr as *const i32).add(ch));
+            if fmt.valid_bits_per_sample == 24 {
+                v &= !0xFF_i32;
+            }
+            (v as f32) / 2_147_483_648.0
+        }
     }
 }
 
 /// Write a normalized `f32` slice (one frame of `fmt.channels` channels) into raw WASAPI buffer.
+/// Uses unaligned stores, masks unused low bits on 24-in-32 PCM, and sanitizes non-finite floats.
 #[inline]
 pub unsafe fn write_raw_frame(
     data: *mut u8,
@@ -419,27 +530,50 @@ pub unsafe fn write_raw_frame(
     frame_idx: usize,
     samples: &[f32],
 ) {
+    if data.is_null() || fmt.channels == 0 || fmt.block_align == 0 {
+        return;
+    }
     let frame_ptr = data.add(frame_idx * fmt.block_align as usize);
     let ch_count = fmt.channels as usize;
     match fmt.sample_format {
         SampleFormat::F32 => {
             let dst = frame_ptr as *mut f32;
             for c in 0..ch_count {
-                *dst.add(c) = *samples.get(c).unwrap_or(&0.0);
+                let s = samples.get(c).copied().unwrap_or(0.0);
+                let safe = if s.is_finite() { s } else { 0.0 };
+                std::ptr::write_unaligned(dst.add(c), safe);
             }
         }
         SampleFormat::I16 => {
             let dst = frame_ptr as *mut i16;
             for c in 0..ch_count {
-                let s = samples.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
-                *dst.add(c) = (s * 32767.0) as i16;
+                let s = samples.get(c).copied().unwrap_or(0.0);
+                let safe = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                std::ptr::write_unaligned(dst.add(c), (safe * 32767.0) as i16);
+            }
+        }
+        SampleFormat::I24 => {
+            for c in 0..ch_count {
+                let s = samples.get(c).copied().unwrap_or(0.0);
+                let safe = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let q = (safe * 8_388_607.0).clamp(-8_388_608.0, 8_388_607.0) as i32;
+                let p = frame_ptr.add(c * 3);
+                *p = (q & 0xFF) as u8;
+                *p.add(1) = ((q >> 8) & 0xFF) as u8;
+                *p.add(2) = ((q >> 16) & 0xFF) as u8;
             }
         }
         SampleFormat::I32 => {
             let dst = frame_ptr as *mut i32;
+            let mask_24 = fmt.valid_bits_per_sample == 24;
             for c in 0..ch_count {
-                let s = samples.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
-                *dst.add(c) = (s * 2_147_483_647.0) as i32;
+                let s = samples.get(c).copied().unwrap_or(0.0);
+                let safe = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let mut q = (safe * 2_147_483_647.0) as i32;
+                if mask_24 {
+                    q &= !0xFF_i32;
+                }
+                std::ptr::write_unaligned(dst.add(c), q);
             }
         }
     }
@@ -450,33 +584,53 @@ pub struct WasapiRenderStream {
     pub render_client: IAudioRenderClient,
     pub clock: Option<IAudioClock>,
     pub clock_freq: u64,
-    pub event_handle: HANDLE,
     pub format: StreamFormat,
     pub buffer_frames: u32,
     pub period_frames: u32,
     pub low_latency_active: bool,
     pub exclusive_active: bool,
+    /// Declared LAST so Rust drops COM interfaces before closing the event handle.
+    event_handle: OwnedHandle,
 }
 
 impl WasapiRenderStream {
-    /// Query exact hardware DMA playback progress `(played_seconds, qpc_seconds)` from `IAudioClock`.
-    /// Returns `None` if the driver does not expose a valid hardware clock or QPC position.
     #[inline]
-    pub fn hardware_play_position(&self) -> Option<(f64, f64)> {
+    pub fn event_handle(&self) -> HANDLE {
+        self.event_handle.raw()
+    }
+
+    /// Query exact hardware DMA playback progress distinguishing valid readings, pre-DMA zero
+    /// ticks (`dev_pos == 0 && qpc == 0`), and genuine COM failures.
+    #[inline]
+    pub fn hardware_play_position_status(&self) -> HwClockReading {
         if self.clock_freq == 0 {
-            return None;
+            return HwClockReading::Unavailable;
         }
-        let clock = self.clock.as_ref()?;
+        let Some(clock) = self.clock.as_ref() else {
+            return HwClockReading::Unavailable;
+        };
         let mut dev_pos = 0u64;
         let mut qpc_100ns = 0u64;
         unsafe {
-            if clock.GetPosition(&mut dev_pos, Some(&mut qpc_100ns)).is_ok() && qpc_100ns > 0 {
-                let played_sec = (dev_pos as f64) / (self.clock_freq as f64);
-                let qpc_sec = (qpc_100ns as f64) * 1e-7;
-                return Some((played_sec, qpc_sec));
+            match clock.GetPosition(&mut dev_pos, Some(&mut qpc_100ns)) {
+                Ok(()) if qpc_100ns > 0 => {
+                    let played_sec = (dev_pos as f64) / (self.clock_freq as f64);
+                    let qpc_sec = (qpc_100ns as f64) * 1e-7;
+                    HwClockReading::Valid(played_sec, qpc_sec)
+                }
+                Ok(()) if dev_pos == 0 => HwClockReading::PreDmaZero,
+                _ => HwClockReading::Unavailable,
             }
         }
-        None
+    }
+
+    /// Query exact hardware DMA playback progress `(played_seconds, qpc_seconds)` from `IAudioClock`.
+    #[inline]
+    pub fn hardware_play_position(&self) -> Option<(f64, f64)> {
+        match self.hardware_play_position_status() {
+            HwClockReading::Valid(p, q) => Some((p, q)),
+            _ => None,
+        }
     }
 }
 
@@ -516,9 +670,6 @@ impl Drop for WasapiRenderStream {
         unsafe {
             let _ = self.client.Stop();
             let _ = self.client.Reset();
-            if !self.event_handle.is_invalid() {
-                let _ = CloseHandle(self.event_handle);
-            }
         }
     }
 }
@@ -585,38 +736,71 @@ unsafe fn try_open_exclusive_render(
     let base_ch = (*mix_ptr).nChannels.clamp(1, 2);
     CoTaskMemFree(Some(mix_ptr as *const _));
 
-    // Probe supported exclusive format (preferred mix sample rate first, then 48000 Hz fallback)
+    // Probe supported exclusive format (strictly require S_OK, not S_FALSE)
     let mut candidates = build_exclusive_candidates(base_sr, base_ch);
+    let make_packed_24 = |sr: u32| -> WAVEFORMATEXTENSIBLE {
+        let ch = base_ch.clamp(1, 2);
+        let block_align = ch * 3;
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: ch,
+                nSamplesPerSec: sr,
+                nAvgBytesPerSec: sr * (block_align as u32),
+                nBlockAlign: block_align,
+                wBitsPerSample: 24,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 24,
+            },
+            dwChannelMask: if ch == 2 { SPEAKER_STEREO_MASK } else { 0x4 },
+            SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+        }
+    };
+    candidates.push(make_packed_24(base_sr));
     if base_sr != 48_000 {
         candidates.extend(build_exclusive_candidates(48_000, base_ch));
+        candidates.push(make_packed_24(48_000));
     }
 
     let mut chosen: Option<WAVEFORMATEXTENSIBLE> = None;
     for cand in &candidates {
         let wf_ptr = &cand.Format as *const WAVEFORMATEX;
         let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, wf_ptr, None);
-        if hr.is_ok() {
+        if hr == S_OK {
             chosen = Some(*cand);
             break;
         }
     }
 
-    // Also try plain legacy 16-bit WAVEFORMATEX if driver rejects WAVEFORMATEXTENSIBLE
-    let legacy_16 = WAVEFORMATEX {
+    // Also try plain legacy 16-bit WAVEFORMATEX at base_sr then 48 kHz
+    let make_legacy_16 = |sr: u32| WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: base_ch,
-        nSamplesPerSec: base_sr,
-        nAvgBytesPerSec: base_sr * (base_ch as u32) * 2,
+        nSamplesPerSec: sr,
+        nAvgBytesPerSec: sr * (base_ch as u32) * 2,
         nBlockAlign: base_ch * 2,
         wBitsPerSample: 16,
         cbSize: 0,
     };
-    let use_legacy = chosen.is_none()
-        && client
-            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &legacy_16, None)
-            .is_ok();
+    let legacy_base = make_legacy_16(base_sr);
+    let legacy_48k = make_legacy_16(48_000);
+    let chosen_legacy = if chosen.is_none() {
+        if client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &legacy_base, None) == S_OK {
+            Some(legacy_base)
+        } else if base_sr != 48_000
+            && client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &legacy_48k, None) == S_OK
+        {
+            Some(legacy_48k)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    if chosen.is_none() && !use_legacy {
+    if chosen.is_none() && chosen_legacy.is_none() {
         return Err(ExclusiveOpenError::Unavailable(
             "裝置不支援標準 Exclusive 格式".to_string(),
         ));
@@ -625,7 +809,7 @@ unsafe fn try_open_exclusive_render(
     let wf_ptr: *const WAVEFORMATEX = if let Some(ref ext) = chosen {
         &ext.Format as *const WAVEFORMATEX
     } else {
-        &legacy_16 as *const WAVEFORMATEX
+        chosen_legacy.as_ref().unwrap() as *const WAVEFORMATEX
     };
     let format = parse_waveformat(wf_ptr).map_err(ExclusiveOpenError::Unavailable)?;
 
@@ -675,33 +859,20 @@ unsafe fn try_open_exclusive_render(
         }
     }
 
-    let event_handle = CreateEventW(None, false, false, None)
-        .map_err(|e| ExclusiveOpenError::Unavailable(format!("CreateEventW failed: {e}")))?;
-    if let Err(e) = client.SetEventHandle(event_handle) {
-        let _ = CloseHandle(event_handle);
-        return Err(ExclusiveOpenError::Unavailable(format!(
-            "Exclusive SetEventHandle failed: {e}"
-        )));
-    }
+    let event_handle = OwnedHandle(
+        CreateEventW(None, false, false, None)
+            .map_err(|e| ExclusiveOpenError::Unavailable(format!("CreateEventW failed: {e}")))?,
+    );
+    client
+        .SetEventHandle(event_handle.raw())
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("Exclusive SetEventHandle failed: {e}")))?;
 
-    let buffer_frames = match client.GetBufferSize() {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = CloseHandle(event_handle);
-            return Err(ExclusiveOpenError::Unavailable(format!(
-                "Exclusive GetBufferSize failed: {e}"
-            )));
-        }
-    };
-    let render_client: IAudioRenderClient = match client.GetService() {
-        Ok(rc) => rc,
-        Err(e) => {
-            let _ = CloseHandle(event_handle);
-            return Err(ExclusiveOpenError::Unavailable(format!(
-                "Exclusive GetService(IAudioRenderClient) failed: {e}"
-            )));
-        }
-    };
+    let buffer_frames = client
+        .GetBufferSize()
+        .map_err(|e| ExclusiveOpenError::Unavailable(format!("Exclusive GetBufferSize failed: {e}")))?;
+    let render_client: IAudioRenderClient = client.GetService().map_err(|e| {
+        ExclusiveOpenError::Unavailable(format!("Exclusive GetService(IAudioRenderClient) failed: {e}"))
+    })?;
     let clock: Option<IAudioClock> = client.GetService().ok();
     let clock_freq = clock
         .as_ref()
@@ -722,12 +893,12 @@ unsafe fn try_open_exclusive_render(
         render_client,
         clock,
         clock_freq,
-        event_handle,
         format,
         buffer_frames,
         period_frames: buffer_frames,
         low_latency_active: true,
         exclusive_active: true,
+        event_handle,
     })
 }
 
@@ -779,6 +950,7 @@ pub fn open_render_stream(
         let mix_ptr = client
             .GetMixFormat()
             .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+        let _mix_guard = CoTaskMemGuard(mix_ptr);
         let format = parse_waveformat(mix_ptr);
 
         let mut low_latency_active = false;
@@ -863,32 +1035,37 @@ pub fn open_render_stream(
             )
         };
 
-        CoTaskMemFree(Some(mix_ptr as *const _));
+        drop(_mix_guard);
 
         let format = format?;
         init_res.map_err(|e| format_wasapi_err("Render IAudioClient::Initialize 失敗", e))?;
 
-        let event_handle = CreateEventW(None, false, false, None)
-            .map_err(|e| format!("CreateEventW failed: {e}"))?;
-        if let Err(e) = active_client.SetEventHandle(event_handle) {
-            let _ = CloseHandle(event_handle);
-            return Err(format!("SetEventHandle failed: {e}"));
-        }
+        let event_handle = OwnedHandle(
+            CreateEventW(None, false, false, None)
+                .map_err(|e| format!("CreateEventW failed: {e}"))?,
+        );
+        active_client
+            .SetEventHandle(event_handle.raw())
+            .map_err(|e| format!("SetEventHandle failed: {e}"))?;
 
-        let buffer_frames = match active_client.GetBufferSize() {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = CloseHandle(event_handle);
-                return Err(format!("GetBufferSize failed: {e}"));
+        let buffer_frames = active_client
+            .GetBufferSize()
+            .map_err(|e| format!("GetBufferSize failed: {e}"))?;
+        if !low_latency_active {
+            let mut default_hns = 0i64;
+            if active_client
+                .GetDevicePeriod(Some(&mut default_hns), None)
+                .is_ok()
+                && default_hns > 0
+            {
+                let real_period = ((default_hns as f64) * (format.sample_rate as f64) / 10_000_000.0)
+                    .round() as u32;
+                period_frames = real_period.clamp(1, buffer_frames.max(1));
             }
-        };
-        let render_client: IAudioRenderClient = match active_client.GetService() {
-            Ok(rc) => rc,
-            Err(e) => {
-                let _ = CloseHandle(event_handle);
-                return Err(format!("GetService(IAudioRenderClient) failed: {e}"));
-            }
-        };
+        }
+        let render_client: IAudioRenderClient = active_client
+            .GetService()
+            .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
         let clock: Option<IAudioClock> = active_client.GetService().ok();
         let clock_freq = clock
             .as_ref()
@@ -900,12 +1077,12 @@ pub fn open_render_stream(
             render_client,
             clock,
             clock_freq,
-            event_handle,
             format,
             buffer_frames,
             period_frames,
             low_latency_active,
             exclusive_active: false,
+            event_handle,
         })
     }
 }
@@ -913,14 +1090,19 @@ pub fn open_render_stream(
 pub struct WasapiCaptureStream {
     pub client: IAudioClient,
     pub capture_client: IAudioCaptureClient,
-    pub event_handle: HANDLE,
     pub format: StreamFormat,
     /// Optional event-driven silent render client keeping loopback clock ticking continuously.
     pub loopback_keepalive: Option<(IAudioClient, IAudioRenderClient, u32)>,
     pub event_driven: bool,
+    /// Declared LAST so Rust drops COM interfaces before closing the event handle.
+    event_handle: OwnedHandle,
 }
 
 impl WasapiCaptureStream {
+    #[inline]
+    pub fn event_handle(&self) -> HANDLE {
+        self.event_handle.raw()
+    }
     /// Pump silent frames into the loopback keep-alive render stream so the Windows audio engine
     /// never pauses loopback callbacks during silence or video pauses.
     pub fn pump_keepalive_silence(&self) -> Result<(), String> {
@@ -952,9 +1134,6 @@ impl Drop for WasapiCaptureStream {
             if let Some((ref ka, _, _)) = self.loopback_keepalive {
                 let _ = ka.Stop();
             }
-            if !self.event_handle.is_invalid() {
-                let _ = CloseHandle(self.event_handle);
-            }
         }
     }
 }
@@ -976,10 +1155,13 @@ pub fn open_capture_stream(
         let mix_ptr = client
             .GetMixFormat()
             .map_err(|e| format!("Capture GetMixFormat failed: {e}"))?;
+        let _mix_guard = CoTaskMemGuard(mix_ptr);
         let format = parse_waveformat(mix_ptr);
 
-        let event_handle = CreateEventW(None, false, false, None)
-            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        let event_handle = OwnedHandle(
+            CreateEventW(None, false, false, None)
+                .map_err(|e| format!("CreateEventW failed: {e}"))?,
+        );
 
         let mut active_client = client;
         let mut event_driven = false;
@@ -1035,7 +1217,7 @@ pub fn open_capture_stream(
                         None,
                     )
                 };
-                if res.is_ok() && active_client.SetEventHandle(event_handle).is_ok() {
+                if res.is_ok() && active_client.SetEventHandle(event_handle.raw()).is_ok() {
                     event_driven = true;
                 }
                 res
@@ -1119,7 +1301,7 @@ pub fn open_capture_stream(
                         };
 
                         if ka_init.is_ok()
-                            && active_ka_client.SetEventHandle(event_handle).is_ok()
+                            && active_ka_client.SetEventHandle(event_handle.raw()).is_ok()
                         {
                             if let (Ok(ka_render), Ok(ka_frames)) = (
                                 active_ka_client.GetService::<IAudioRenderClient>(),
@@ -1128,11 +1310,9 @@ pub fn open_capture_stream(
                                 if ka_render.GetBuffer(ka_frames).is_ok() {
                                     let _ = ka_render.ReleaseBuffer(ka_frames, 2);
                                 }
-                                if active_ka_client.Start().is_ok() {
-                                    event_driven = true;
-                                    loopback_keepalive =
-                                        Some((active_ka_client, ka_render, ka_frames));
-                                }
+                                // Defer active_ka_client.Start() until format/GetService succeed
+                                loopback_keepalive =
+                                    Some((active_ka_client, ka_render, ka_frames));
                             }
                         }
                     }
@@ -1141,35 +1321,30 @@ pub fn open_capture_stream(
             }
         };
 
-        CoTaskMemFree(Some(mix_ptr as *const _));
+        drop(_mix_guard);
 
-        let format = match format {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = CloseHandle(event_handle);
-                return Err(e);
+        let format = format?;
+        init_res.map_err(|e| format!("Capture IAudioClient::Initialize failed: {e}"))?;
+
+        let capture_client: IAudioCaptureClient = active_client
+            .GetService()
+            .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
+
+        if let Some((ref ka_client, _, _)) = loopback_keepalive {
+            if ka_client.Start().is_ok() {
+                event_driven = true;
+            } else {
+                loopback_keepalive = None;
             }
-        };
-        if let Err(e) = init_res {
-            let _ = CloseHandle(event_handle);
-            return Err(format!("Capture IAudioClient::Initialize failed: {e}"));
         }
-
-        let capture_client: IAudioCaptureClient = match active_client.GetService() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = CloseHandle(event_handle);
-                return Err(format!("GetService(IAudioCaptureClient) failed: {e}"));
-            }
-        };
 
         Ok(WasapiCaptureStream {
             client: active_client,
             capture_client,
-            event_handle,
             format,
             loopback_keepalive,
             event_driven,
+            event_handle,
         })
     }
 }
@@ -1179,6 +1354,9 @@ pub fn open_capture_stream(
 pub struct CachedVolumeEndpoint {
     endpoint_id: String,
     vol: Option<IAudioEndpointVolume>,
+    last_failed: Option<(String, Instant)>,
+    /// Declared LAST so `vol` drops strictly before `CoUninitialize`.
+    _com: Option<ComGuard>,
 }
 
 impl CachedVolumeEndpoint {
@@ -1186,6 +1364,8 @@ impl CachedVolumeEndpoint {
         Self {
             endpoint_id: String::new(),
             vol: None,
+            last_failed: None,
+            _com: None,
         }
     }
 
@@ -1196,9 +1376,17 @@ impl CachedVolumeEndpoint {
             return None;
         }
         if self.endpoint_id != endpoint_id || self.vol.is_none() {
+            if let Some((ref failed_id, ts)) = self.last_failed {
+                if failed_id == endpoint_id && ts.elapsed() < Duration::from_secs(5) {
+                    return None;
+                }
+            }
             self.endpoint_id.clear();
             self.vol = None;
-            let _com = ComGuard::init_mta();
+            if self._com.is_none() {
+                self._com = Some(ComGuard::init_sta_or_existing());
+            }
+            let mut bound = false;
             if let Ok(enumerator) = create_device_enumerator() {
                 let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
@@ -1206,9 +1394,14 @@ impl CachedVolumeEndpoint {
                         if let Ok(v) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                             self.endpoint_id = endpoint_id.to_string();
                             self.vol = Some(v);
+                            self.last_failed = None;
+                            bound = true;
                         }
                     }
                 }
+            }
+            if !bound {
+                self.last_failed = Some((endpoint_id.to_string(), Instant::now()));
             }
         }
         self.vol.as_ref()
@@ -1216,6 +1409,7 @@ impl CachedVolumeEndpoint {
 
     pub fn invalidate(&mut self) {
         self.vol = None;
+        self.last_failed = None;
     }
 
     pub fn get(&mut self, endpoint_id: &str) -> Option<(f32, bool)> {
@@ -1344,6 +1538,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             bits_per_sample: 32,
+            valid_bits_per_sample: 32,
             block_align: 8,
             sample_format: SampleFormat::F32,
         };
@@ -1362,6 +1557,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             bits_per_sample: 16,
+            valid_bits_per_sample: 16,
             block_align: 4,
             sample_format: SampleFormat::I16,
         };
@@ -1380,6 +1576,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             bits_per_sample: 32,
+            valid_bits_per_sample: 32,
             block_align: 8,
             sample_format: SampleFormat::I32,
         };
@@ -1389,6 +1586,54 @@ mod tests {
             assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 0) - 0.25).abs() < 1e-6);
             assert!((read_raw_sample(buf_i32.as_ptr(), &fmt_i32, 0, 1) - (-0.75)).abs() < 1e-6);
         }
+
+        // 4. I24 packed stereo + 24-in-32 LSB zeroing + 1-byte unaligned pointer safety
+        let fmt_i24 = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            block_align: 6,
+            sample_format: SampleFormat::I24,
+        };
+        let mut buf_i24 = [0u8; 6];
+        unsafe {
+            write_raw_frame(buf_i24.as_mut_ptr(), &fmt_i24, 0, &[0.5, -0.5]);
+            assert!((read_raw_sample(buf_i24.as_ptr(), &fmt_i24, 0, 0) - 0.5).abs() < 1e-5);
+            assert!((read_raw_sample(buf_i24.as_ptr(), &fmt_i24, 0, 1) - (-0.5)).abs() < 1e-5);
+        }
+
+        let fmt_24in32 = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            block_align: 8,
+            sample_format: SampleFormat::I32,
+        };
+        let mut unaligned = [0xFFu8; 17];
+        unsafe {
+            let ptr = unaligned.as_mut_ptr().add(1); // intentionally 1-byte misaligned!
+            write_raw_frame(ptr, &fmt_24in32, 0, &[0.25, -0.25]);
+            assert_eq!(*ptr, 0, "24-in-32 LSB must be zeroed");
+            assert!((read_raw_sample(ptr, &fmt_24in32, 0, 0) - 0.25).abs() < 1e-5);
+            assert!((read_raw_sample(ptr, &fmt_24in32, 0, 1) - (-0.25)).abs() < 1e-5);
+            write_raw_frame(ptr, &fmt_f32, 0, &[f32::NAN, f32::INFINITY]);
+            assert_eq!(read_raw_sample(ptr, &fmt_f32, 0, 0), 0.0);
+            assert_eq!(read_raw_sample(ptr, &fmt_f32, 0, 1), 0.0);
+        }
+
+        // Reject WAVEFORMATEXTENSIBLE with cbSize < 22
+        let short_ext = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 384_000,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 8,
+        };
+        assert!(unsafe { parse_waveformat(&short_ext as *const WAVEFORMATEX) }.is_err());
     }
 
     #[test]

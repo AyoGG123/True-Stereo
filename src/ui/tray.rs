@@ -137,6 +137,7 @@ impl TrayController {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("True Stereo — 原生級雙設備立體聲聚合引擎")
             .with_icon(icon)
             .build()
@@ -159,19 +160,30 @@ impl TrayController {
                 // Apply immediately in background even while hidden
                 let cur = params.running.load(Ordering::Acquire);
                 if cur {
+                    params.test_tone.store(0, Ordering::Relaxed);
                     params.reset_output_mode_tier();
+                    params.reset_adaptive_headroom();
+                    params.run_epoch.fetch_add(1, Ordering::Release);
                 }
                 params.running.store(!cur, Ordering::Release);
                 ctx_menu.request_repaint();
                 let _ = tx_menu.send(TrayCommand::ToggleRunning);
             } else if event.id == swap_id {
-                let cur = params.swap_lr.load(Ordering::Relaxed);
-                params.swap_lr.store(!cur, Ordering::Relaxed);
+                let next = !params.swap_lr.load(Ordering::Relaxed);
+                params.swap_lr.store(next, Ordering::Relaxed);
+                // Persist immediately in background even when UI window is SW_HIDE
+                let _ = std::thread::Builder::new()
+                    .name("true-stereo-save".into())
+                    .spawn(move || {
+                        let mut cfg = crate::config::AppConfig::load();
+                        cfg.swap_lr = next;
+                        let _ = cfg.save();
+                    });
                 ctx_menu.request_repaint();
                 let _ = tx_menu.send(TrayCommand::ToggleSwapLr);
             } else if event.id == quit_id {
                 allow_quit.store(true, Ordering::Release);
-                restore_win32_window(hwnd_raw);
+                // Post WM_CLOSE directly without showing/flashing a hidden window
                 if hwnd_raw != 0 {
                     unsafe {
                         let _ = PostMessageW(

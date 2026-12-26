@@ -1,20 +1,26 @@
 use crate::audio::wasapi::{create_device_enumerator, ComGuard};
-use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use windows::core::{implement, w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use std::time::{Duration, Instant};
+use windows::core::{implement, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Media::Audio::{
     EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl, DEVICE_STATE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_CLOSE, WM_POWERBROADCAST, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+    TranslateMessage, UnregisterClassW, CREATESTRUCTW, DEVICE_NOTIFY_WINDOW_HANDLE,
+    GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_CLOSE,
+    WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 #[derive(Debug, Clone)]
@@ -28,6 +34,15 @@ pub enum SystemAudioEvent {
     SystemResume,
 }
 
+#[inline]
+unsafe fn safe_pcwstr(p: &PCWSTR) -> String {
+    if p.0.is_null() {
+        String::new()
+    } else {
+        p.to_string().unwrap_or_default()
+    }
+}
+
 #[implement(IMMNotificationClient)]
 struct NotificationClient {
     tx: Sender<SystemAudioEvent>,
@@ -39,20 +54,20 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         pwstrdeviceid: &PCWSTR,
         _dwnewstate: DEVICE_STATE,
     ) -> windows::core::Result<()> {
-        let id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        let _ = self.tx.send(SystemAudioEvent::DeviceStateChanged(id));
+        let id = unsafe { safe_pcwstr(pwstrdeviceid) };
+        let _ = self.tx.try_send(SystemAudioEvent::DeviceStateChanged(id));
         Ok(())
     }
 
     fn OnDeviceAdded(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-        let id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        let _ = self.tx.send(SystemAudioEvent::DeviceAdded(id));
+        let id = unsafe { safe_pcwstr(pwstrdeviceid) };
+        let _ = self.tx.try_send(SystemAudioEvent::DeviceAdded(id));
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-        let id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        let _ = self.tx.send(SystemAudioEvent::DeviceRemoved(id));
+        let id = unsafe { safe_pcwstr(pwstrdeviceid) };
+        let _ = self.tx.try_send(SystemAudioEvent::DeviceRemoved(id));
         Ok(())
     }
 
@@ -62,7 +77,7 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         _role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
-        let _ = self.tx.send(SystemAudioEvent::DefaultDeviceChanged);
+        let _ = self.tx.try_send(SystemAudioEvent::DefaultDeviceChanged);
         Ok(())
     }
 
@@ -71,14 +86,18 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         pwstrdeviceid: &PCWSTR,
         _key: &PROPERTYKEY,
     ) -> windows::core::Result<()> {
-        let id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        let _ = self.tx.send(SystemAudioEvent::PropertyChanged(id));
+        let id = unsafe { safe_pcwstr(pwstrdeviceid) };
+        let _ = self.tx.try_send(SystemAudioEvent::PropertyChanged(id));
         Ok(())
     }
 }
 
-static POWER_EVENT_TX: parking_lot::Mutex<Option<Sender<SystemAudioEvent>>> =
-    parking_lot::Mutex::new(None);
+struct PowerWndState {
+    tx: Sender<SystemAudioEvent>,
+    last_resume: Option<Instant>,
+}
+
+static NEXT_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "system" fn power_wnd_proc(
     hwnd: HWND,
@@ -87,28 +106,57 @@ unsafe extern "system" fn power_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCCREATE => {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_POWERBROADCAST => {
-            let code = wparam.0 as u32;
-            if let Some(ref tx) = *POWER_EVENT_TX.lock() {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PowerWndState;
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                let code = wparam.0 as u32;
                 if code == PBT_APMSUSPEND {
-                    let _ = tx.send(SystemAudioEvent::SystemSuspend);
+                    state.last_resume = None;
+                    let _ = state.tx.try_send(SystemAudioEvent::SystemSuspend);
                 } else if code == PBT_APMRESUMEAUTOMATIC || code == PBT_APMRESUMESUSPEND {
-                    let _ = tx.send(SystemAudioEvent::SystemResume);
+                    // Deduplicate paired PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND events
+                    let should_emit = state
+                        .last_resume
+                        .map(|t| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if should_emit {
+                        state.last_resume = Some(Instant::now());
+                        let _ = state.tx.try_send(SystemAudioEvent::SystemResume);
+                    }
                 }
             }
             LRESULT(1)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PowerWndState;
+            if !state_ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(state_ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
 /// Background monitor listening to Windows Core Audio hot-plug notifications (`IMMNotificationClient`)
-/// and ACPI sleep/wake power events (`WM_POWERBROADCAST`).
+/// and ACPI / Modern Standby (S0ix) sleep/wake events (`WM_POWERBROADCAST`).
 pub struct HotplugMonitor {
     rx: Receiver<SystemAudioEvent>,
     stop: Arc<AtomicBool>,
@@ -118,7 +166,7 @@ pub struct HotplugMonitor {
 
 impl HotplugMonitor {
     pub fn start() -> Self {
-        let (tx, rx) = unbounded();
+        let (tx, rx) = bounded(256);
         let stop = Arc::new(AtomicBool::new(false));
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
 
@@ -144,25 +192,32 @@ impl HotplugMonitor {
                     }
                 });
 
-                *POWER_EVENT_TX.lock() = Some(tx_clone);
-
-                // Invisible top-level window (never in Taskbar/Alt-Tab) so WM_POWERBROADCAST
-                // broadcast sleep/wake notifications are actually delivered by Windows.
+                // Invisible top-level window with unique class name & per-window user state
+                // so overlapping HotplugMonitors never clobber each other or leak WNDCLASSW.
                 unsafe {
                     let hinstance = GetModuleHandleW(None).unwrap_or_default();
-                    let class_name = w!("TrueStereoPowerMonitor");
+                    let class_id = NEXT_CLASS_ID.fetch_add(1, Ordering::Relaxed);
+                    let class_str = format!("TrueStereoPowerMonitor_{class_id}\0");
+                    let class_wide: Vec<u16> = class_str.encode_utf16().collect();
+                    let class_name = PCWSTR(class_wide.as_ptr());
+
                     let wc = WNDCLASSW {
                         lpfnWndProc: Some(power_wnd_proc),
                         hInstance: hinstance.into(),
                         lpszClassName: class_name,
                         ..Default::default()
                     };
-                    let _ = RegisterClassW(&wc);
+                    let registered = RegisterClassW(&wc) != 0;
+
+                    let state_ptr = Box::into_raw(Box::new(PowerWndState {
+                        tx: tx_clone,
+                        last_resume: None,
+                    }));
 
                     let hwnd = CreateWindowExW(
                         WS_EX_TOOLWINDOW,
                         class_name,
-                        w!("TrueStereoPowerMonitor"),
+                        class_name,
                         WS_OVERLAPPED,
                         0,
                         0,
@@ -171,11 +226,17 @@ impl HotplugMonitor {
                         None,
                         None,
                         hinstance,
-                        None,
+                        Some(state_ptr as *const _),
                     );
 
                     if let Ok(hwnd) = hwnd {
                         hwnd_clone.store(hwnd.0 as isize, Ordering::Release);
+                        let power_reg = RegisterSuspendResumeNotification(
+                            HANDLE(hwnd.0),
+                            DEVICE_NOTIFY_WINDOW_HANDLE,
+                        )
+                        .ok();
+
                         let mut msg = MSG::default();
                         while !stop_clone.load(Ordering::Acquire) {
                             let ret = GetMessageW(&mut msg, None, 0, 0);
@@ -185,14 +246,23 @@ impl HotplugMonitor {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
-                    } else {
-                        while !stop_clone.load(Ordering::Acquire) {
-                            thread::sleep(std::time::Duration::from_millis(200));
+
+                        if let Some(reg) = power_reg {
+                            let _ = UnregisterSuspendResumeNotification(reg);
                         }
+                        hwnd_clone.store(0, Ordering::Release);
+                    } else {
+                        drop(Box::from_raw(state_ptr));
+                        while !stop_clone.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+
+                    if registered {
+                        let _ = UnregisterClassW(class_name, hinstance);
                     }
                 }
 
-                *POWER_EVENT_TX.lock() = None;
                 if let (Some(e), Some(c)) = (enumerator, client) {
                     unsafe {
                         let _ = e.UnregisterEndpointNotificationCallback(&c);
@@ -226,5 +296,27 @@ impl Drop for HotplugMonitor {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_client_handles_null_pcwstr_safely() {
+        let (tx, rx) = bounded(4);
+        let client: IMMNotificationClient = NotificationClient { tx }.into();
+        let null_ptr = PCWSTR::null();
+        unsafe {
+            assert!(client.OnDeviceStateChanged(null_ptr, DEVICE_STATE(1)).is_ok());
+            assert!(client.OnDeviceAdded(null_ptr).is_ok());
+            assert!(client.OnDeviceRemoved(null_ptr).is_ok());
+            assert!(client.OnPropertyValueChanged(null_ptr, PROPERTYKEY::default()).is_ok());
+        }
+        assert!(matches!(rx.try_recv(), Ok(SystemAudioEvent::DeviceStateChanged(s)) if s.is_empty()));
+        assert!(matches!(rx.try_recv(), Ok(SystemAudioEvent::DeviceAdded(s)) if s.is_empty()));
+        assert!(matches!(rx.try_recv(), Ok(SystemAudioEvent::DeviceRemoved(s)) if s.is_empty()));
+        assert!(matches!(rx.try_recv(), Ok(SystemAudioEvent::PropertyChanged(s)) if s.is_empty()));
     }
 }
